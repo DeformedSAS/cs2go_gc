@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <string.h>
 #include <wchar.h>
 #include <array>
 #include <string>
@@ -123,37 +124,50 @@ static void *LoadModuleAndFindSymbol(const wchar_t *abosoluteModulePath, const c
     return function;
 }
 
-static std::string g_CustomCmdLineA;
-
-typedef LPSTR(WINAPI *GetCommandLineA_t)();
+// cs2go: the engine reads the process command line through GetCommandLineA, so we
+// patch it to return the original command line plus the mod arguments
+static std::string g_customCmdLine;
 
 static LPSTR WINAPI HookedGetCommandLineA()
 {
-    return const_cast<LPSTR>(g_CustomCmdLineA.c_str());
+    return const_cast<LPSTR>(g_customCmdLine.c_str());
 }
 
-static void DetourGetCommandLineA() // deformedsas: took a while but it works, it launches cs2go directly.
+static void DetourGetCommandLineA()
 {
-    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    if (!hKernel32)
-        return;
-
-    GetCommandLineA_t pOriginalGetCommandLineA = (GetCommandLineA_t)GetProcAddress(hKernel32, "GetCommandLineA");
-    if (!pOriginalGetCommandLineA)
-        return;
-
-    g_CustomCmdLineA = pOriginalGetCommandLineA();
-    g_CustomCmdLineA += " -game cs2go/csgo -language cs2go -steam"; // add _ru for russian. make sure to change launcher_target to cs2go_rus or something else while compiling in cmakelists.txt
-
-    BYTE *pTarget = (BYTE *)pOriginalGetCommandLineA;
-
-    DWORD dwOldProtect;
-    if (VirtualProtect(pTarget, 5, PAGE_EXECUTE_READWRITE, &dwOldProtect))
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel32)
     {
-        DWORD relOffset = (DWORD)HookedGetCommandLineA - (DWORD)pTarget - 5;
-        pTarget[0] = 0xE9; // jmp opcode
-        *(DWORD *)(pTarget + 1) = relOffset;
-        VirtualProtect(pTarget, 5, dwOldProtect, &dwOldProtect);
+        return;
+    }
+
+    BYTE *target = reinterpret_cast<BYTE *>(GetProcAddress(kernel32, "GetCommandLineA"));
+    if (!target)
+    {
+        return;
+    }
+
+    g_customCmdLine = reinterpret_cast<LPSTR(WINAPI *)()>(target)();
+    g_customCmdLine += " -game cs2go/csgo -language cs2go -steam";
+
+#if defined(_WIN64)
+    // mov rax, imm64; jmp rax
+    BYTE patch[12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+    const ULONG_PTR destination = reinterpret_cast<ULONG_PTR>(&HookedGetCommandLineA);
+    memcpy(patch + 2, &destination, sizeof(destination));
+#else
+    // jmp rel32
+    BYTE patch[5] = { 0xE9, 0, 0, 0, 0 };
+    const DWORD relative = reinterpret_cast<DWORD>(&HookedGetCommandLineA) - reinterpret_cast<DWORD>(target) - sizeof(patch);
+    memcpy(patch + 1, &relative, sizeof(relative));
+#endif
+
+    DWORD oldProtect;
+    if (VirtualProtect(target, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtect))
+    {
+        memcpy(target, patch, sizeof(patch));
+        VirtualProtect(target, sizeof(patch), oldProtect, &oldProtect);
+        FlushInstructionCache(GetCurrentProcess(), target, sizeof(patch));
     }
 }
 

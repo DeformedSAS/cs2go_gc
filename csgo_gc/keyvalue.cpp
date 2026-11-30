@@ -330,25 +330,8 @@ bool KeyValue::Dedupe(std::vector<size_t> &order, std::vector<bool> &removed)
 
     auto &subkeys = *children;
 
-void KeyValue::Merge(const KeyValue &other)
-{
-    if (!other.m_string.empty())
-    {
-        m_string = other.m_string;
-    }
-
-    for (const KeyValue &otherSubkey : other.m_subkeys)
-    {
-        KeyValue *existing = FindOrCreateSubkey(otherSubkey.m_name);
-        existing->Merge(otherSubkey);
-    }
-}
-
-static void WriteString(FILE *f, std::string_view value)
-{
-    fputc('"', f);
-
-    for (char ch : value)
+    order.resize(subkeys.size());
+    for (size_t i = 0; i < subkeys.size(); i++)
     {
         order[i] = i;
     }
@@ -457,6 +440,56 @@ KeyValueWrite::KeyValueWrite(FILE *file)
 
 void KeyValueWrite::WriteText(std::string_view text)
 {
-    KeyValue &subkey = AddSubkey(name);
-    subkey.m_string = value;
+    fwrite(text.data(), 1, text.size(), m_file);
+}
+
+void KeyValueWrite::WriteQuoted(std::string_view text)
+{
+    WriteText("\"");
+
+    std::size_t start = 0;
+
+    for (size_t i = text.find_first_of("\"\\"); i != std::string_view::npos; i = text.find_first_of("\"\\", i + 1))
+    {
+        WriteText(text.substr(start, i - start));
+        WriteText("\\");
+        start = i;
+    }
+
+    WriteText(text.substr(start));
+    WriteText("\"");
+}
+
+void KeyValueWrite::WriteIndent()
+{
+    for (int i = 0; i < m_depth; i++)
+    {
+        WriteText("\t");
+    }
+}
+
+void KeyValueWrite::BeginBlock(std::string_view name)
+{
+    WriteIndent();
+    WriteQuoted(name);
+    WriteText("\n");
+    WriteIndent();
+    WriteText("{\n");
+    m_depth++;
+}
+
+void KeyValueWrite::AddString(std::string_view name, std::string_view value)
+{
+    WriteIndent();
+    WriteQuoted(name);
+    WriteText("\t\t");
+    WriteQuoted(value);
+    WriteText("\n");
+}
+
+void KeyValueWrite::EndBlock()
+{
+    m_depth--;
+    WriteIndent();
+    WriteText("}\n");
 }

@@ -1,12 +1,22 @@
 #include "stdafx.h"
 #include "item_schema.h"
+#include <stdio.h>
 #include "case_opening.h"
 #include "config.h"
 #include "item.h"
 #include "keyvalue.h"
 #include "random.h"
 
-constexpr const char *ExtraItemSchemaPath = "csgo_gc/items_extra.txt";
+constexpr const char *ExtraItemSchemaPath = "cs2go/gc/items_extra.txt";
+
+// optional item schema files shipped with the cs2go mod, merged after the main schema
+constexpr const char *ModItemSchemaPaths[] = {
+    "cs2go/csgo/scripts/items/cs2go.txt",
+    "cs2go/csgo/scripts/items/pro.txt",
+    "cs2go/csgo/scripts/items/cs2/cs2.txt",
+    "cs2go/csgo/scripts/items/cs2/majors.txt",
+    "cs2go/csgo/scripts/items/cs2/skins.txt",
+};
 
 // ideally this would get parsed from the item schema...
 static Rarity ItemRarityFromString(std::string_view name)
@@ -145,34 +155,41 @@ Rarity LootListItem::CaseRarity() const
 
 ItemSchema::ItemSchema()
 {
-    KeyValue itemSchema{ "root" };
-    if (!itemSchema.ParseFromFile("cs2go/csgo/scripts/items/items_game.txt"))
+    // we want to load the extra item schema first
+    KeyValueRead itemSchemaRead{ ExtraItemSchemaPath };
+    if (!itemSchemaRead.Good())
     {
         assert(false);
         return;
     }
 
-    // to load other items_game stuff
-    const char *extraFiles[] = {
-        "cs2go/csgo/scripts/items/cs2go.txt",
-        "cs2go/csgo/scripts/items/pro.txt",
-        "cs2go/csgo/scripts/items/cs2/cs2.txt",
-        "cs2go/csgo/scripts/items/cs2/majors.txt",
-        "cs2go/csgo/scripts/items/cs2/skins.txt"
-    };
-
-    for (const char *filePath : extraFiles)
+    // append the public item schema
+    if (!itemSchemaRead.MergeToFromFile(GetConfig().m_itemSchemaPath.c_str()))
     {
-        KeyValue extraSchema{ "root" };
-        if (extraSchema.ParseFromFile(filePath))
+        assert(false);
+        return;
+    }
+
+    // cs2go: merge the mod's additional item definitions on top. these are
+    // optional, so missing files are skipped silently, but a file that exists
+    // and fails to parse is reported
+    for (const char *extraPath : ModItemSchemaPaths)
+    {
+        FILE *probe = fopen(extraPath, "rb");
+        if (!probe)
         {
-            if (const KeyValue *extraItemsGame = extraSchema.GetSubkey("items_game"))
-            {   // then merge them into memory
-                KeyValue *itemsGameNode = itemSchema.FindOrCreateSubkey("items_game");
-                itemsGameNode->Merge(*extraItemsGame);
-            }
+            continue;
+        }
+
+        fclose(probe);
+
+        if (!itemSchemaRead.MergeToFromFile(extraPath))
+        {
+            Platform::Print("Failed to merge extra item schema {}\n", extraPath);
         }
     }
+
+    const KeyValue &itemSchema = itemSchemaRead.Root();
 
     const KeyValue *itemsGame = itemSchema.GetSubkey("items_game");
     if (!itemsGame)
@@ -232,22 +249,6 @@ ItemSchema::ItemSchema()
     if (musicDefinitionsKey)
     {
         ParseMusicDefinitions(musicDefinitionsKey);
-    }
-
-    // unusual loot lists are not included in client_loot_lists
-    // we need to parse these after items and paint kits but before client_loot_lists
-    {
-        KeyValue unusualLootLists{ "unusual_loot_lists" };
-
-        if (unusualLootLists.ParseFromFile("cs2go/gc/unusual_loot_lists.txt"))
-        {
-            ParseLootLists(&unusualLootLists, true);
-        }
-        else
-        {
-            // no knives sorry
-            assert(false);
-        }
     }
 
     const KeyValue *lootListsKey = itemsGame->GetSubkey("client_loot_lists");

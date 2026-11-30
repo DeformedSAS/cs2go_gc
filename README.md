@@ -17,6 +17,15 @@ In Valve games, the Game Coordinator (GC) is a backend service most notably resp
 
 Missing inventory features (trade ups, souvenirs, StatTrak swaps, etc.) are planned. Operation-related features are not currently planned. Matchmaking is not planned, as a proper implementation would require a centralized server, which this project intentionally avoids.
 
+## cs2go layout
+
+This fork is built for the cs2go mod only. The launchers are named `cs2go` and `cs2go_srcds`, always append `-game cs2go/csgo -language cs2go -steam` to the command line, and the GC reads its files relative to the game directory:
+
+- `cs2go/gc/config.txt`, `inventory.txt`, `price_sheet.txt`, `items_extra.txt`
+- `cs2go/csgo/scripts/items/items_game.txt` (plus optional `cs2go.txt`, `pro.txt` and `cs2/*.txt`, merged on top)
+
+The continuous build workflow packages these example files into `cs2go/gc/` for you.
+
 ## Installation
 
 - Download [CS:GO from Steam](steam://install/4465480)

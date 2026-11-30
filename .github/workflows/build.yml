@@ -31,7 +31,7 @@ jobs:
         vcpkgDirectory: '${{ github.workspace }}/vcpkg'
         vcpkgJsonGlob: 'vcpkg.json'
         vcpkgConfigurationJsonGlob: 'vcpkg-configuration.json'
-        doNotCache: true
+        doNotCache: true # cache vcpkg_installed ourselves instead
 
     - name: Get vcpkg commit
       id: vcpkg-commit
@@ -48,59 +48,70 @@ jobs:
       with:
         path: |
           ${{ github.workspace }}/build/vcpkg_installed
-        key: vcpkg-${{ matrix.os }}-${{ steps.vcpkg-commit.outputs.sha }}-${{ hashFiles('vcpkg.json') }}
+          ${{ github.workspace }}/build_ds/vcpkg_installed
+        key: vcpkg-${{ matrix.os }}-${{ steps.runner-image.outputs.version }}-${{ steps.vcpkg-commit.outputs.sha }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'overlays/**') }}
         restore-keys: |
           vcpkg-${{ matrix.os }}-${{ steps.runner-image.outputs.version }}-${{ steps.vcpkg-commit.outputs.sha }}-
 
+    - if: matrix.os == 'ubuntu-latest'
+      name: Dependencies
+      run: |
+        sudo dpkg --add-architecture i386
+        sudo apt-get update
+        sudo apt install --yes --no-install-recommends gcc-multilib g++-multilib
+
+    # ugh, should clean this up
     - if: matrix.os == 'ubuntu-latest'
       name: Build Linux
       run: |
         mkdir ${{ github.workspace }}/release
         cmake -B ${{ github.workspace }}/build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -S ${{ github.workspace }} -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DOUTDIR=${{ github.workspace }}/release -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-linux
-        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go
+        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go csgo_gc
+        cmake -B ${{ github.workspace }}/build_ds -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -S ${{ github.workspace }} -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_ASM_FLAGS=-m32 -DOUTDIR=${{ github.workspace }}/release -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x86-linux
+        cmake --build ${{ github.workspace }}/build_ds --config ${{ matrix.build_type }} --target cs2go_srcds csgo_gc
 
     - if: matrix.os == 'macos-15'
       name: Build macOS
       run: |
         mkdir ${{ github.workspace }}/release
         cmake -B ${{ github.workspace }}/build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -S ${{ github.workspace }} -DCMAKE_OSX_ARCHITECTURES=x86_64 -DFUNCHOOK_CPU=x86 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DOUTDIR=${{ github.workspace }}/release -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-osx
-        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go cs2go
+        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go csgo_gc
 
     - if: matrix.os == 'windows-latest'
       name: Build Windows
       run: |
         mkdir ${{ github.workspace }}/release
         cmake -A Win32 -B ${{ github.workspace }}/build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -S ${{ github.workspace }} -DOUTDIR=${{ github.workspace }}/release -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET:STRING=x86-windows-static
-        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go cs2go_srcds
+        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }} --target cs2go cs2go_srcds csgo_gc
 
     - name: Package
       shell: bash
       run: |
         cp $GITHUB_WORKSPACE/README.md $GITHUB_WORKSPACE/release/
         mkdir $GITHUB_WORKSPACE/release/licenses
-        cp $GITHUB_WORKSPACE/LICENSE $GITHUB_WORKSPACE/release/licenses/LICENSE-cs2go.txt
+        cp $GITHUB_WORKSPACE/LICENSE $GITHUB_WORKSPACE/release/licenses/LICENSE-cs2go_gc.txt
         cp $GITHUB_WORKSPACE/build/_deps/distorm-src/COPYING $GITHUB_WORKSPACE/release/licenses/LICENSE-distorm.txt
         cp $GITHUB_WORKSPACE/build/_deps/funchook-src/LICENSE $GITHUB_WORKSPACE/release/licenses/LICENSE-funchook.txt
-        mkdir $GITHUB_WORKSPACE/release/cs2go_gc
-        cp $GITHUB_WORKSPACE/examples/config.txt $GITHUB_WORKSPACE/release/cs2go_gc/
-        cp $GITHUB_WORKSPACE/examples/inventory.txt $GITHUB_WORKSPACE/release/cs2go_gc/
-        cp $GITHUB_WORKSPACE/examples/price_sheet.txt $GITHUB_WORKSPACE/release/cs2go_gc/
-        cp $GITHUB_WORKSPACE/examples/unusual_loot_lists.txt $GITHUB_WORKSPACE/release/cs2go_gc/
+        # the gc reads its files from cs2go/gc relative to the game directory
+        mkdir -p $GITHUB_WORKSPACE/release/cs2go/gc
+        cp $GITHUB_WORKSPACE/examples/config.txt $GITHUB_WORKSPACE/release/cs2go/gc/
+        cp $GITHUB_WORKSPACE/examples/inventory.txt $GITHUB_WORKSPACE/release/cs2go/gc/
+        cp $GITHUB_WORKSPACE/examples/price_sheet.txt $GITHUB_WORKSPACE/release/cs2go/gc/
+        cp $GITHUB_WORKSPACE/examples/items_extra.txt $GITHUB_WORKSPACE/release/cs2go/gc/
 
+        # bullshit to get licenses of dependencies installed via vcpkg
         case "${{ matrix.os }}" in
-          ubuntu-latest)  TRIPLET=x64-linux ;;
+          ubuntu-latest)  TRIPLET=x86-linux ;;
           macos-15)       TRIPLET=x64-osx ;;
           windows-latest) TRIPLET=x86-windows-static ;;
         esac
         VCPKG_SHARE="$GITHUB_WORKSPACE/build/vcpkg_installed/$TRIPLET/share"
-        if [ -d "$VCPKG_SHARE" ]; then
-          for portdir in "$VCPKG_SHARE"/*/; do
-            port=$(basename "$portdir")
-            if [ -f "${portdir}copyright" ]; then
-              cp "${portdir}copyright" "$GITHUB_WORKSPACE/release/licenses/LICENSE-$port.txt"
-            fi
-          done
-        fi
+        for portdir in "$VCPKG_SHARE"/*/; do
+          port=$(basename "$portdir")
+          if [ -f "${portdir}copyright" ]; then
+            cp "${portdir}copyright" "$GITHUB_WORKSPACE/release/licenses/LICENSE-$port.txt"
+          fi
+        done
 
     - name: Zip artifacts (Windows)
       if: runner.os == 'Windows'
@@ -110,6 +121,7 @@ jobs:
       run: |
         $out = Join-Path $env:GITHUB_WORKSPACE $env:OUTNAME
         if (Test-Path $out) { Remove-Item $out -Force }
+        # include everything under release
         Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE 'release\*') -DestinationPath $out -Force
         Get-ChildItem $out
 
@@ -146,8 +158,11 @@ jobs:
           TAG=continuous
           files=( $(find artifacts -type f -name "*.zip") )
 
+          # schizo check
           if [ ${#files[@]} -gt 0 ]; then
             gh release delete "$TAG" --cleanup-tag --repo "$REPO" --yes || true
+
+            # kludge to avoid the release being created as a draft...
             sleep 10s
 
             gh release create "$TAG" --repo "$REPO" \

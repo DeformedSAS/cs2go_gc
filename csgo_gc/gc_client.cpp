@@ -673,15 +673,15 @@ void ClientGC::StoreGetUserData(GCMessageRead &messageRead)
         return;
     }
 
-    KeyValue priceSheet{ "price_sheet" };
-    if (!priceSheet.ParseFromFile("cs2go/gc/price_sheet.txt"))
+    KeyValueRead priceSheetRead{ "cs2go/gc/price_sheet.txt" };
+    if (!priceSheetRead.Good())
     {
         return;
     }
 
     std::string binaryString;
     binaryString.reserve(1 << 17);
-    priceSheet.BinaryWriteToString(binaryString);
+    priceSheetRead.Root().BinaryWriteToString(binaryString);
 
     // fuck you idiot
     CMsgStoreGetUserDataResponse response;
@@ -953,6 +953,9 @@ void ClientGC::ProcessCasketItemLoadContents(GCMessageRead &messageRead)
         Platform::Print("Parsing CMsgCasketItem failed, ignoring\n");
         return;
     }
+
+    InventoryChangeMessages contents = m_inventory.LoadCasketContents(message.casket_item_id());
+    SendInventoryChangeMessages(contents);
 
     CMsgGCItemCustomizationNotification notification;
     notification.set_request(k_EGCItemCustomizationNotification_CasketContents);

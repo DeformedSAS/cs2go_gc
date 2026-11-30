@@ -56,12 +56,7 @@ public:
     KeyValue() = default;
     KeyValue(std::string_view name);
 
-    bool ParseFromFile(const char *path);
-    bool WriteToFile(const char *path);
-    void Merge(const KeyValue &other);
-    KeyValue *FindOrCreateSubkey(std::string_view name);
-
-    void BinaryWriteToString(std::string &buffer);
+    void BinaryWriteToString(std::string &buffer) const;
 
     std::string_view Name() const { return m_name; }
 
@@ -159,12 +154,10 @@ public:
     }
 
 private:
-    bool Parse(KeyValueParser &parser, std::string_view path);
-    void WriteToFile(FILE *f, int indent);
+    void WriteText(std::string_view text);
+    void WriteQuoted(std::string_view text);
+    void WriteIndent();
 
     FILE *m_file{};
     int m_depth{};
 };
-
-// FIXME: might want to move, now also used by appid.cpp
-std::string LoadFile(const char *path);
