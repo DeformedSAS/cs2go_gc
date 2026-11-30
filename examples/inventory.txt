@@ -29,4 +29,9 @@
 		"class_id"		"3"
 		"slot_id"		"2"
 	}
+	"87"
+	{
+		"class_id"		"2"
+		"slot_id"		"30"
+	}
 }
