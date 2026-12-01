@@ -74,6 +74,16 @@ void GCConfig::Load()
 
     m_country = config.GetString("country", m_country);
     m_currency = config.GetNumber("currency", m_currency);
+
+    const KeyValue *discord = config.GetSubkey("discord_rpc");
+    if (discord)
+    {
+        m_discordEnabled = discord->GetNumber("enabled", m_discordEnabled);
+        m_discordAppId = discord->GetString("app_id", m_discordAppId);
+        m_discordGsiPort = discord->GetNumber("gsi_port", m_discordGsiPort);
+        m_discordMapImages = discord->GetNumber("map_images", m_discordMapImages);
+        m_discordDefaultImage = discord->GetString("default_image", m_discordDefaultImage);
+    }
 }
 
 float GCConfig::GetRarityWeight(Rarity rarity) const

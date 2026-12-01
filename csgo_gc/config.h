@@ -54,6 +54,13 @@ public:
     std::string m_country{ "FI" };
     int m_currency{ 2 };
 
+    // discord rich presence (client only)
+    bool m_discordEnabled{ true };
+    std::string m_discordAppId; // empty = disabled, create one at discord.com/developers
+    uint16_t m_discordGsiPort{ 13002 }; // loopback port for the game state integration posts
+    bool m_discordMapImages{ true }; // use map/mode names as asset keys
+    std::string m_discordDefaultImage{ "logo" }; // asset key used in the menu or when map images are off
+
 private:
     // default to valve weights
     std::vector<RarityWeight> m_rarityWeights{
