@@ -56,3 +56,16 @@
 // connect to the websocket server at 127.0.0.1:13001
 // empty or null means the server is disabled
 "inventory_editor_origin"	"https://mikkokko.github.io"
+
+// discord rich presence (client only). shows lobby/map/mode/score on your discord profile.
+// the game feeds us its state through game state integration, the cfg file for that is
+// written to cs2go/csgo/cfg automatically
+"discord_rpc"
+{
+	"enabled"		"1"
+	"app_id"		"1577330838788378804"
+	"gsi_port"		"13002"
+	"map_images"	"1"
+	"default_image"	"cs2go_logo"
+	"activity_name"	"Counter-Strike 2: Global Offensive"
+}

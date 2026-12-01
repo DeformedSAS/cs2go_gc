@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "platform.h"
 #include "config.h"
+#include "discord_presence.h"
 #include "steam_hook.h"
 
 #if defined(_WIN32)
@@ -18,4 +19,9 @@ void InstallGC(bool dedicated)
 #endif
 
     SteamHookInstall(dedicated);
+
+    if (!dedicated)
+    {
+        DiscordPresenceStart();
+    }
 }
