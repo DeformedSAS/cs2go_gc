@@ -8,14 +8,6 @@
 #define MOD_BIN_DIR_NARROW "cs2go\\bin"
 #define MOD_BIN_DIR L"cs2go\\bin"
 
-// dlls that something imports statically. the loader resolves static imports
-// internally (never through LoadLibrary), so we can't hook those. loading them
-// ourselves from the mod directory before the engine starts makes the loader
-// reuse them by name when the import comes up later
-static const wchar_t *const PreloadDlls[] = {
-    L"panorama.dll",
-};
-
 // the mod's stdshader_dx9.dll wraps the original, which used to be renamed to
 // stdshader_dx9_5.dll. if nobody provides that file, hand out the untouched
 // original instead so the renamed copy isn't needed anywhere
@@ -198,7 +190,13 @@ static HMODULE WINAPI Hk_LoadLibraryExW(LPCWSTR fileName, HANDLE file, DWORD fla
                 redirectFlags |= LOAD_WITH_ALTERED_SEARCH_PATH;
             }
 
+            // if the mod's copy can't be loaded (missing export, mismatched dependency, ...)
+            // we fall back to the game's own, so don't pop up the loader's error dialog for it
+            UINT previousErrorMode = GetErrorMode();
+            SetErrorMode(previousErrorMode | SEM_FAILCRITICALERRORS);
             HMODULE module = Og_LoadLibraryExW(redirect.c_str(), file, redirectFlags);
+            DWORD redirectError = GetLastError();
+            SetErrorMode(previousErrorMode);
             if (module)
             {
                 Platform::Print("Redirected '{}' to '{}'\n", ToUtf8(fileName), ToUtf8(redirect));
@@ -206,10 +204,9 @@ static HMODULE WINAPI Hk_LoadLibraryExW(LPCWSTR fileName, HANDLE file, DWORD fla
             }
 
             // don't make the game fail to start over this, just use whatever it asked for
-            DWORD error = GetLastError();
             Platform::Print("Could not load redirected '{}' (error {}), falling back to '{}'\n",
-                ToUtf8(redirect), error, ToUtf8(fileName));
-            SetLastError(error);
+                ToUtf8(redirect), redirectError, ToUtf8(fileName));
+            SetLastError(redirectError);
         }
     }
 
@@ -294,23 +291,5 @@ void InstallDllRedirects()
         WarnBox("funchook_install failed for LoadLibraryExW: %s\ndlls in " MOD_BIN_DIR_NARROW " will not be used.",
             funchook_error_message(funchook));
         return;
-    }
-
-    for (const wchar_t *name : PreloadDlls)
-    {
-        std::wstring path = s_modBinDir + L"\\" + name;
-        if (!FileExists(path))
-        {
-            continue;
-        }
-
-        if (LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
-        {
-            Platform::Print("Preloaded '{}'\n", ToUtf8(path));
-        }
-        else
-        {
-            Platform::Print("Could not preload '{}' (error {})\n", ToUtf8(path), GetLastError());
-        }
     }
 }
