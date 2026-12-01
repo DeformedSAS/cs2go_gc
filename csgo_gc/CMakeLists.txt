@@ -52,7 +52,7 @@ add_library(csgo_gc STATIC
     steamutilsproxy.cpp)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    target_sources(csgo_gc PRIVATE platform_windows.cpp)
+    target_sources(csgo_gc PRIVATE dll_redirect.cpp platform_windows.cpp)
 else()
     target_sources(csgo_gc PRIVATE platform_unix.cpp)
 endif()

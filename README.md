@@ -26,6 +26,16 @@ This fork is built for the cs2go mod only. The launchers are named `cs2go` and `
 
 The continuous build workflow packages these example files into `cs2go/gc/` for you.
 
+### Mod dlls in `cs2go/bin` (Windows)
+
+Custom engine dlls (the PBR shaders, a patched `panorama.dll`) go in `cs2go/bin`, so nothing in the game's own `bin` folder has to be replaced or renamed. The launcher hooks `LoadLibraryExW` at startup: whenever the engine asks for `bin/foo.dll`, and `cs2go/bin/foo.dll` exists, that one is loaded instead. If `cs2go/bin` doesn't exist, nothing is hooked.
+
+- `cs2go/bin/stdshader_dx9.dll`: your custom shader dll, loaded in place of the game's.
+- `stdshader_dx9_5.dll` (the original the custom dll loads): either put a copy in `cs2go/bin`, or leave it out and the game's untouched `bin/stdshader_dx9.dll` is used for it.
+- `panorama.dll` is also preloaded from `cs2go/bin`, because other dlls can import it statically and the loader never asks `LoadLibrary` about those.
+
+Redirects are logged as `Redirected '...' to '...'` (see `log_output` in config.txt).
+
 ## Installation
 
 - Download [CS:GO from Steam](steam://install/4465480)

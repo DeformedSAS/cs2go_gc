@@ -3,9 +3,19 @@
 #include "config.h"
 #include "steam_hook.h"
 
+#if defined(_WIN32)
+#include "dll_redirect.h"
+#endif
+
 void InstallGC(bool dedicated)
 {
     Platform::Initialize();
     LoadConfig();
+
+#if defined(_WIN32)
+    // cs2go: load dlls from cs2go/bin instead of replacing the game's own
+    InstallDllRedirects();
+#endif
+
     SteamHookInstall(dedicated);
 }
