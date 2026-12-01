@@ -25,11 +25,14 @@ add_library(csgo_gc STATIC
     appid.cpp
     case_opening.cpp
     config.cpp
+    discord_ipc.cpp
+    discord_presence.cpp
     gc_client.cpp
     gc_message.cpp
     gc_server.cpp
     gc_shared.cpp
     graffiti.cpp
+    gsi_server.cpp
     inventory.cpp
     inventory_editor.cpp
     inventory_modify.cpp
@@ -100,4 +103,9 @@ endif()
 # libwebsockets kludge
 if(WIN32)
     target_link_libraries(csgo_gc PRIVATE synchronization)
+endif()
+
+# discord rpc / gsi listener use plain winsock
+if(WIN32)
+    target_link_libraries(csgo_gc PRIVATE ws2_32)
 endif()
