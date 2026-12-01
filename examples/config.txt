@@ -60,16 +60,11 @@
 // discord rich presence (client only). shows lobby/map/mode/score on your discord profile.
 // the game feeds us its state through game state integration, the cfg file for that is
 // written to cs2go/csgo/cfg automatically
-//
-// setup: create an application at https://discord.com/developers/applications, paste its
-// "Application ID" below. optionally upload art under Rich Presence > Art Assets: one asset
-// named like the default_image, plus assets named after maps (de_dust2, de_mirage, ...)
-// and modes (competitive, casual, scrimcomp2v2, deathmatch, ...) for map_images
 "discord_rpc"
 {
 	"enabled"		"1"
-	"app_id"		""
+	"app_id"		"1577330838788378804"
 	"gsi_port"		"13002"
 	"map_images"	"1"
-	"default_image"	"logo"
+	"default_image"	"cs2go_logo"
 }
