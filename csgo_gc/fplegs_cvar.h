@@ -45,8 +45,9 @@ struct Var
     bool Bool() const { return Float() != 0.0f; }
 };
 
-// Waits (up to about a minute) for the client dll to finish registering its own
-// convars, then registers all of them. Returns false if anything looked wrong.
+// Registers all of them in one non-blocking attempt. Call it from the game's main thread
+// after the game has finished booting (never from a startup thread: that races with the
+// engine registering its own convars). Returns false if anything looked wrong.
 bool Register(Var *const *vars, int count);
 
 } // namespace FpCvar

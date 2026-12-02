@@ -377,6 +377,25 @@ void SyncConfig(bool force = false) {
     }
 }
 
+// Console variable registration happens once, on the game's main thread, from the first
+// local-player draw (the game is fully booted by then). Doing it from the startup thread
+// raced with the engine's own convar registration and crashed the game before it booted.
+std::atomic<bool> g_convarsWanted{ false };
+std::atomic<bool> g_convarsTried{ false };
+void MaybeRegisterConvars() {
+    if (!g_convarsWanted.load() || g_convarsTried.load()) return;
+    if (!g_mainThread || GetCurrentThreadId() != g_mainThread) return;
+    if (g_convarsTried.exchange(true)) return;
+
+    constexpr int kNumVars = static_cast<int>(sizeof(g_vars) / sizeof(g_vars[0]));
+    if (FpCvar::Register(g_vars, kNumVars)) {
+        Log("[fplegs] registered %d console variables, see cl_fp_legs_enable and friends.\n", kNumVars);
+        SyncConfig(true);
+    } else {
+        Log("[fplegs] console variables unavailable, running on the defaults from config.txt.\n");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
@@ -399,6 +418,7 @@ bool __fastcall hk_ShouldDraw(void* rend, void* /*edx*/) {
     if (result) ++c_sdOrigTrue;
     if (!g_mainThread && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_client == kRva_Caller_UpdateVisibility)
         g_mainThread = GetCurrentThreadId();
+    MaybeRegisterConvars();
     uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
     NoteCaller(ret);
 
@@ -1105,16 +1125,14 @@ DWORD WINAPI InitThread(LPVOID) {
 
     Log("[fplegs] hooks installed. client.dll at %p.\n", reinterpret_cast<void*>(g_client));
 
-    // Console variables, registered last: this waits for the client dll to finish its own
-    // cvar registration first.
-    constexpr int kNumVars = static_cast<int>(sizeof(g_vars) / sizeof(g_vars[0]));
+    // Console variables are registered later, on the main thread, from the first local-player
+    // draw (see MaybeRegisterConvars). Touching the engine's cvar system from this startup
+    // thread crashed the game during boot.
     if (!GetConfig().m_fpLegsConvars) {
         Log("[fplegs] console variables disabled in config.txt, running on its fplegs block.\n");
-    } else if (FpCvar::Register(g_vars, kNumVars)) {
-        Log("[fplegs] registered %d console variables, see cl_fp_legs_enable and friends.\n", kNumVars);
-        SyncConfig(true);
     } else {
-        Log("[fplegs] console variables unavailable, running on the defaults from config.txt.\n");
+        g_convarsWanted = true;
+        Log("[fplegs] console variables will be registered once you are in a game.\n");
     }
     DebugThread(nullptr); // this thread has nothing else to do
     return 0;

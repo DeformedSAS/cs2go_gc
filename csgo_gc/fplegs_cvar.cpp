@@ -199,28 +199,15 @@ static void *CreateClone(const void *donor, const Var &var)
 
 bool Register(Var *const *vars, int count)
 {
-    // wait until the engine has a cvar system and the client dll has registered its own convars
-    void *cvar = nullptr;
-    for (int i = 0; i < 600; ++i)
-    {
-        cvar = GetCvarInterface();
-        if (cvar && SafeFindVar(cvar, kClientCvar))
-        {
-            break;
-        }
-
-        cvar = nullptr;
-        Sleep(100);
-    }
-
-    if (!cvar)
+    // Single attempt, never waits. This must be called from the game's main thread once the
+    // game is up (see fplegs.cpp): polling or registering from another thread while the engine
+    // is still booting races with its own convar registration and takes the game down.
+    void *cvar = GetCvarInterface();
+    if (!cvar || !SafeFindVar(cvar, kClientCvar))
     {
         Platform::Print("[fplegs] ICvar not available ({} not found)\n", kClientCvar);
         return false;
     }
-
-    // give the client dll a moment to finish whatever it's doing
-    Sleep(250);
 
     // the FindVar slot is what everything else hangs on, make sure it behaves
     void *donor = nullptr;
