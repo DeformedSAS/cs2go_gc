@@ -1,0 +1,1134 @@
+// fplegs - first-person legs for the final legacy CS:GO build (client.dll, 12 Oct 2023).
+//
+// Built into cs2go_gc: started from InstallGC (see main.cpp) and tuned live through
+// cl_fp_legs_* console variables (see fplegs_cvar.h for how those get registered).
+// Defaults can be set in the "fplegs" block of cs2go/gc/config.txt.
+//
+// How it works:
+//   1. Hooks C_CSPlayer's IClientRenderable::ShouldDraw (vtable slot 3) so the
+//      local player is drawn while alive in first person.
+//   2. Hooks C_CSPlayer's IClientRenderable::SetupBones (slot 13). After the
+//      game builds the bones, the head/neck/arm chains are collapsed to zero
+//      scale and the whole body is pushed back along the body yaw so the
+//      camera isn't inside the torso.
+//
+// All addresses below were taken from this exact build of client.dll and are
+// checked at startup; on any mismatch the mod does nothing.
+
+#include "stdafx.h"
+#include "fplegs.h"
+
+// 32-bit msvc only: the hooks are specific to the 32-bit client.dll and use __thiscall/SEH
+#if defined(_WIN32) && !defined(_WIN64) && defined(_MSC_VER)
+
+#include "config.h"
+#include "fplegs_cvar.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX // windows.h defines min/max macros that break std::min/std::max
+#endif
+#include <windows.h>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <cstdarg>
+#include <cstdlib>
+#include <intrin.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Build-specific constants (client.dll, TimeDateStamp 0x65272025)
+// ---------------------------------------------------------------------------
+constexpr uint32_t kExpectedTimestamp = 0x65272025;
+constexpr uint32_t kExpectedImageSize = 0x05509000;
+
+constexpr uintptr_t kRva_CSPlayer_RenderableVT = 0x00BFCA8C; // C_CSPlayer, IClientRenderable sub-vtable
+constexpr uintptr_t kRva_ShouldDraw            = 0x003E7E80; // expected original of slot 3
+constexpr uintptr_t kRva_SetupBones            = 0x003E8480; // expected original of slot 13
+constexpr int       kSlot_GetRenderAngles      = 2;
+constexpr int       kSlot_ShouldDraw           = 3;
+constexpr int       kSlot_SetupBones           = 13;
+constexpr int       kSlot_DrawModel            = 9;
+
+constexpr uintptr_t kRva_LocalPlayerActive = 0x052BF6D8; // active local player
+constexpr uintptr_t kRva_LocalPlayerSlots  = 0x03249DEC; // per split-screen slot array, [0] fallback
+
+// C_BaseEntity / C_BaseAnimating field offsets (from the entity base, not the renderable)
+constexpr uintptr_t kOff_LifeState  = 0x25F;  // m_lifeState, 0 = alive
+constexpr uintptr_t kOff_BoneArray  = 0x26A8; // CBoneAccessor::m_pBones (matrix3x4_t*)
+constexpr uintptr_t kOff_StudioHdr  = 0x2950; // CStudioHdr*
+constexpr uintptr_t kOff_ViewOffsetZ = 0x110; // m_vecViewOffset[2]
+constexpr uintptr_t kOff_DuckAmount  = 0x2FBC; // m_flDuckAmount (0..1)
+constexpr int       kSlot_GetRenderOrigin = 1;
+
+// C_BaseWeaponWorldModel (the third-person gun), IClientRenderable sub-vtable
+constexpr uintptr_t kRva_WorldModel_RenderableVT = 0x00B90D0C;
+constexpr uintptr_t kRva_WM_ShouldDraw          = 0x001A7EB0;
+constexpr uintptr_t kRva_WM_DrawModel           = 0x001A7770;
+
+// C_EconWearable (cosmetic gloves), IClientRenderable sub-vtable. Its DrawModel slot
+// points at the shared C_BaseAnimating::DrawModel; patching this table only affects wearables.
+constexpr uintptr_t kRva_Wearable_RenderableVT = 0x00CBAE78;
+constexpr uintptr_t kRva_Wear_DrawModel        = 0x001D4120;
+constexpr uintptr_t kOff_Wear_OwnerHandle      = 0x14C; // read as +0x148 from the renderable
+constexpr uintptr_t kOff_Wear_OtherHandle      = 0x308; // read as +0x304 from the renderable
+constexpr uintptr_t kOff_WM_WeaponHandle        = 0x2A00; // world model -> weapon (0x29FC from the renderable)
+constexpr uintptr_t kOff_Weapon_OwnerHandle     = 0x3240; // weapon -> owner
+constexpr uintptr_t kRva_EntityTable            = 0x04E051CC; // handle -> entity table, 16-byte entries
+constexpr uintptr_t kRva_Caller_UpdateVisibility = 0x001E6A05;
+// Return address inside the player's "draw my attached children" loop (func 0x3DEA10),
+// right after it calls each child's ShouldDraw.
+constexpr uintptr_t kRva_Caller_PlayerChildren   = 0x003DEB36;
+// The gun's own DrawModel (0x1A7770) asks ShouldDraw again before drawing; this is
+// the return address of that call.
+constexpr uintptr_t kRva_Caller_WMDrawRecheck    = 0x001A7790;
+thread_local bool t_wmShadowDraw = false;
+// Draw flags of the local player's draw in progress on this thread (0 = none).
+thread_local int             t_localDrawFlags = 0;
+
+// studiohdr_t / mstudiobone_t (public Source model format, v49)
+constexpr uintptr_t kHdr_NumBones   = 0x9C;
+constexpr uintptr_t kHdr_BoneIndex  = 0xA0;
+constexpr uintptr_t kBone_Stride    = 0xD8;
+constexpr uintptr_t kBone_NameIndex = 0x00;
+constexpr uintptr_t kBone_Parent    = 0x04;
+
+constexpr int kMaxBones = 256;
+
+struct Mat34 { float m[3][4]; };
+
+// ---------------------------------------------------------------------------
+// Config: a plain copy of the cl_fp_legs_* convars, refreshed by SyncConfig()
+// ---------------------------------------------------------------------------
+struct Config {
+    bool        enabled   = true;
+    float       back      = 4.0f;   // units to push the body back along body yaw
+    float       down      = 0.0f;   // units to lower the body (negative raises)
+    bool        debug3p   = false;  // also apply bone edits in third person (diagnostic)
+    float       crouchAlpha = 0.35f; // leg opacity when fully crouched (1 = no fade)
+    float       heightSmooth = 0.15f; // seconds; removes body bob vs camera (0 = off)
+    float       crouchBack   = 8.0f;  // extra units pushed back when fully crouched
+    float       hipBack      = 8.0f;  // units the hips move back while the feet stay planted (leg IK)
+    bool        strict       = true;  // only the visibility update hears "yes, draw the local player"
+    float       hipUp        = 2.0f;  // units the hips are raised (with HipBack)
+    bool        hipDrop      = false; // also lower the hips so straight legs still reach the feet
+    float       bodyFollow   = 1.0f;  // 0..1: how much the legs-view body snaps to where you look
+    float       spineTilt    = 40.0f; // degrees the visible torso (spine_0 and up) is bent back
+    float       pelvisTilt   = 30.0f; // degrees the pelvis is tipped back so the cut-off waist faces away
+    int         shadowMode   = 3;     // 0 none, 1 legs-only, 2 full body, 3 full body minus ShadowHideRoots
+    bool        shadowGun    = false;  // draw your gun in the shadow (modes 2 and 3)
+    bool        shadowFollow = false;  // move the shadow body back by Back/CrouchBack too
+    std::vector<std::string> shadowHideRoots{ "neck_0" };
+    std::vector<std::string> hideRoots{ "spine_0" };
+    std::string collapseTo   = "pelvis"; // hidden bones are squashed onto this bone
+    float       collapseDown = 3.0f;     // ...and this many units below it
+} g_cfg;
+
+std::atomic<bool>  g_enabled{ true };
+std::atomic<bool>  g_fpActive{ false }; // local player is alive and in first person this frame
+
+uintptr_t g_client = 0;
+DWORD     g_mainThread = 0;
+
+// Diagnostics (shown in a console window once per second)
+std::atomic<long> c_sdAll{0}, c_sdLocal{0}, c_sdOrigTrue{0}, c_sdForced{0};
+std::atomic<long> c_sbLocal{0}, c_sbApplied{0}, c_dmLocal{0}, c_dmDrew{0};
+std::atomic<bool> g_bonesOn{ true };
+// Diagnostics (F10 / F11): turn parts of the legs-view edit off to find what hides the muzzle flash.
+std::atomic<bool> g_diagNoCollapse{ false }, g_diagNoMove{ false };
+std::atomic<long> c_flagForced{0};
+
+// Who calls ShouldDraw for the local player (return addresses as client.dll RVAs)
+struct CallerTally { uintptr_t rva; long n; };
+CallerTally g_callers[16];
+std::mutex  g_callerMutex;
+void NoteCaller(uintptr_t ret) {
+    uintptr_t rva = ret - g_client;
+    std::lock_guard<std::mutex> l(g_callerMutex);
+    for (auto& c : g_callers) {
+        if (c.rva == rva) { ++c.n; return; }
+        if (c.n == 0) { c.rva = rva; c.n = 1; return; }
+    }
+}   // F9: bone edits on/off (diagnostic)
+std::atomic<int>  d_numBones{-1}, d_anchor{-1}, d_hidden{-1}, d_rigOk{-1};
+std::atomic<long> c_preSetup{0}, c_rebuiltInDraw{0};
+std::atomic<float> g_lastBoneTime{0.0f};
+bool BuildRig(const char* sh);
+
+// printf-style, goes to the game console (and gc_log.txt) depending on log_output in config.txt
+void Log(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    Platform::Print("{}", buf);
+}
+
+using ShouldDraw_t      = bool(__thiscall*)(void* rend);
+using SetupBones_t      = bool(__thiscall*)(void* rend, Mat34* out, int maxBones, int mask, float time);
+using GetRenderAngles_t = const float*(__thiscall*)(void* rend);
+using GetRenderOrigin_t = const float*(__thiscall*)(void* rend);
+using DrawModel_t       = int(__thiscall*)(void* rend, int flags, const uint8_t* instance); // instance[0] = alpha
+
+ShouldDraw_t      o_ShouldDraw      = nullptr;
+SetupBones_t      o_SetupBones      = nullptr;
+GetRenderAngles_t o_GetRenderAngles = nullptr;
+GetRenderOrigin_t o_GetRenderOrigin = nullptr;
+DrawModel_t       o_DrawModel       = nullptr;
+ShouldDraw_t      o_WM_ShouldDraw   = nullptr;
+DrawModel_t       o_WM_DrawModel    = nullptr;
+DrawModel_t       o_Wear_DrawModel  = nullptr;
+using GetModelRenderable_t = void*(__thiscall*)(void* rend);
+GetModelRenderable_t o_WM_GetModelRenderable = nullptr;
+constexpr int       kSlot_GetClientModelRenderable = 37;
+constexpr uintptr_t kRva_WM_GetModelRenderable     = 0x001A7950;
+constexpr uintptr_t kRva_WM_SetupBones             = 0x001A79F0; // slot 13
+constexpr uintptr_t kRva_Wear_SetupBones           = 0x001D3140; // slot 13
+SetupBones_t o_WM_SetupBones = nullptr, o_Wear_SetupBones = nullptr;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+char* LocalPlayer() {
+    char* lp = *reinterpret_cast<char**>(g_client + kRva_LocalPlayerActive);
+    if (!lp) lp = *reinterpret_cast<char**>(g_client + kRva_LocalPlayerSlots);
+    return lp;
+}
+
+inline char* EntFromRend(void* rend) { return static_cast<char*>(rend) - 4; }
+
+char* EntFromHandle(uint32_t h) {
+    if (h == 0xFFFFFFFFu) return nullptr;
+    char* e = reinterpret_cast<char*>(g_client + kRva_EntityTable) + (h & 0xFFFF) * 16;
+    if (*reinterpret_cast<uint32_t*>(e + 4) != (h >> 16)) return nullptr;
+    return *reinterpret_cast<char**>(e);
+}
+
+// Is this weapon world model held by the local player?
+bool WorldModelIsLocal(char* wm) {
+    char* weapon = EntFromHandle(*reinterpret_cast<uint32_t*>(wm + kOff_WM_WeaponHandle));
+    if (!weapon) return false;
+    char* owner = EntFromHandle(*reinterpret_cast<uint32_t*>(weapon + kOff_Weapon_OwnerHandle));
+    return owner && owner == LocalPlayer();
+}
+// True if this world model belongs to the gun the local player is holding right now
+// (not one of the other weapons in the inventory, which the game keeps hidden).
+// MainViewForward: the current view's forward vector, written by the view renderer
+// (AngleVectors at 0x1038D08C fills forward/right/up at 0x15245AD8/AE4/AF0).
+constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
+constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
+constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
+bool WorldModelIsActiveLocal(char* wm) {
+    char* lp = LocalPlayer();
+    if (!lp) return false;
+    char* weapon = EntFromHandle(*reinterpret_cast<uint32_t*>(wm + kOff_WM_WeaponHandle));
+    return weapon && weapon == EntFromHandle(*reinterpret_cast<uint32_t*>(lp + kOff_ActiveWeaponHandle));
+}
+inline bool  IsAlive(char* ent)      { return *reinterpret_cast<uint8_t*>(ent + kOff_LifeState) == 0; }
+
+std::vector<std::string> SplitList(const std::string& s) {
+    std::vector<std::string> out; std::string cur;
+    for (char c : s + ",") {
+        if (c == ',') { if (!cur.empty()) out.push_back(cur); cur.clear(); }
+        else if (c != ' ') cur += c;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Console variables. Defaults are the values from the old fplegs.ini; the "fplegs"
+// block in config.txt overrides them (key = name without the cl_fp_legs_ prefix).
+// ---------------------------------------------------------------------------
+using FpCvar::Var;
+//                          name                            default   help                                                             min   max
+Var cv_enable       { "cl_fp_legs_enable",            "1",    "1 = show your legs in first person, 0 = off (bind a key with: toggle cl_fp_legs_enable)", 0, 1 };
+Var cv_back         { "cl_fp_legs_back",              "0",    "Units to push the body back so the camera isn't inside the torso (try 0-8)" };
+Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower the body (negative raises it)" };
+Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "0",    "Extra units the legs are pushed back when fully crouched" };
+Var cv_crouchAlpha  { "cl_fp_legs_crouch_alpha",      "0.35", "Leg opacity when fully crouched (may have no effect: player models are compiled opaque)", 0, 1 };
+Var cv_heightSmooth { "cl_fp_legs_height_smoothing",  "0",    "Smooths body bob vs the camera when crouching/landing, in seconds (0 = off)", 0, 1 };
+Var cv_hipBack      { "cl_fp_legs_hip_back",          "8",    "Move the hips back this many units while the feet stay planted (0 = off, try 6-14)" };
+Var cv_hipUp        { "cl_fp_legs_hip_up",            "4",    "Raise the hips by this many units together with hip_back (try 0-6)" };
+Var cv_hipDrop      { "cl_fp_legs_hip_drop",          "1",    "1 = also lower the hips so straight legs still reach the feet (bends the knees more)", 0, 1 };
+Var cv_pelvisTilt   { "cl_fp_legs_pelvis_tilt",       "0",    "Tip the pelvis back by this many degrees (0 = off, try 20-60)" };
+Var cv_spineTilt    { "cl_fp_legs_spine_tilt",        "50",   "Bend the visible torso back by this many degrees (0 = off, try 20-70)" };
+Var cv_bodyFollow   { "cl_fp_legs_body_follow",       "0",    "0..1: how quickly the body turns to where you look (1 = instantly like CS2, 0 = CS:GO behaviour)", 0, 1 };
+Var cv_strict       { "cl_fp_legs_strict_shoulddraw", "1",    "1 = only the visibility update is told to draw you (keeps muzzle flash in first person). Set 0 if the legs vanish", 0, 1 };
+Var cv_hideRoots    { "cl_fp_legs_hide_roots",        "neck_0,arm_upper_L,arm_lower_L,arm_upper_R,arm_lower_R", "Comma separated bones to hide, with everything attached below them (spine_0 leaves only hips and legs)" };
+Var cv_collapseTo   { "cl_fp_legs_collapse_to",       "spine_3", "Hidden bones are squashed onto this bone (pelvis folds the cut-off torso into the hips)" };
+Var cv_collapseDown { "cl_fp_legs_collapse_down",     "3",    "...and this many units below it" };
+Var cv_shadowMode   { "cl_fp_legs_shadow_mode",       "2",    "Your own shadow in first person: 0 none, 1 legs only, 2 full body + gun, 3 full body + gun minus shadow_hide_roots", 0, 3 };
+Var cv_shadowHide   { "cl_fp_legs_shadow_hide_roots", "neck_0", "Bones left out of the shadow with shadow_mode 3" };
+Var cv_shadowGun    { "cl_fp_legs_shadow_gun",        "1",    "EXPERIMENTAL: draw your gun in the shadow (shadow_mode 2 and 3)", 0, 1 };
+Var cv_debug3p      { "cl_fp_legs_debug_3p",         "0",    "Diagnostic: also apply the bone edits in third person", 0, 1 };
+Var cv_debug        { "cl_fp_legs_debug",             "0",    "Diagnostic: print hook statistics to the console once per second", 0, 1 };
+Var cv_diagBones    { "cl_fp_legs_diag_bones",        "1",    "Diagnostic: 0 = skip all bone edits (shows the full body)", 0, 1 };
+Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = don't hide the upper body", 0, 1 };
+Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
+
+Var* const g_vars[] = {
+    &cv_enable, &cv_back, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
+    &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_debug3p, &cv_debug, &cv_diagBones,
+    &cv_diagNoCollapse, &cv_diagNoMove,
+};
+
+// Per-model bone plan, rebuilt when the local player's model changes.
+struct BonePlan {
+    const char*       hdr = nullptr;
+    int               numBones = 0;
+    int               anchor = 0;      // collapsed bones are squashed onto this bone
+    std::vector<bool> hidden;
+};
+BonePlan   g_plan;        // legs view: hide upper body, squash into CollapseTo
+BonePlan   g_shadowPlan;  // ShadowMode 3: hide ShadowHideRoots, squash onto their parent
+BonePlan   g_fullPlan;    // ShadowMode 2 + ShadowFollowBack: hide nothing, only shift
+std::mutex g_planMutex;
+
+bool BuildPlan(const char* sh, BonePlan& plan, const std::vector<std::string>& roots, const std::string& collapseTo) {
+    int num = *reinterpret_cast<const int*>(sh + kHdr_NumBones);
+    int idx = *reinterpret_cast<const int*>(sh + kHdr_BoneIndex);
+    if (num <= 0 || num > kMaxBones || idx <= 0) return false;
+
+    plan.hdr = sh;
+    plan.numBones = num;
+    plan.anchor = 0;
+    plan.hidden.assign(num, false);
+
+    int firstRoot = -1;
+    for (int i = 0; i < num; ++i) {
+        const char* bone   = sh + idx + i * kBone_Stride;
+        const char* name   = bone + *reinterpret_cast<const int*>(bone + kBone_NameIndex);
+        int         parent = *reinterpret_cast<const int*>(bone + kBone_Parent);
+
+        bool isRoot = false;
+        for (auto& r : roots)
+            if (_stricmp(name, r.c_str()) == 0) { isRoot = true; break; }
+
+        // Studio bones are stored parent-before-child, so one pass is enough.
+        if (isRoot || (parent >= 0 && parent < i && plan.hidden[parent])) plan.hidden[i] = true;
+        if (isRoot && firstRoot < 0) {
+            firstRoot = i;
+            if (parent >= 0) plan.anchor = parent; // e.g. spine_3 for neck_0
+        }
+    }
+    // Squash target: a named bone (default pelvis) so the cut folds down into the hips
+    // instead of opening up towards the camera.
+    if (!collapseTo.empty()) {
+        for (int i = 0; i < num; ++i) {
+            const char* bone = sh + idx + i * kBone_Stride;
+            const char* name = bone + *reinterpret_cast<const int*>(bone + kBone_NameIndex);
+            if (_stricmp(name, collapseTo.c_str()) == 0 && !plan.hidden[i]) { plan.anchor = i; break; }
+        }
+    }
+    return firstRoot >= 0;
+}
+
+// Copy the convars into g_cfg. Cheap, runs at most every 50 ms from the render hooks.
+std::mutex g_cfgMutex;
+void SyncConfig(bool force = false) {
+    static std::atomic<DWORD> last{ 0 };
+    DWORD now = GetTickCount();
+    if (!force && now - last.load() < 50) return;
+    std::unique_lock<std::mutex> lock(g_cfgMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    last = now;
+
+    g_cfg.enabled      = cv_enable.Bool();
+    g_enabled          = g_cfg.enabled;
+    g_cfg.back         = cv_back.Float();
+    g_cfg.down         = cv_down.Float();
+    g_cfg.crouchBack   = cv_crouchBack.Float();
+    g_cfg.crouchAlpha  = cv_crouchAlpha.Float();
+    g_cfg.heightSmooth = cv_heightSmooth.Float();
+    g_cfg.hipBack      = cv_hipBack.Float();
+    g_cfg.hipUp        = cv_hipUp.Float();
+    g_cfg.hipDrop      = cv_hipDrop.Bool();
+    g_cfg.pelvisTilt   = cv_pelvisTilt.Float();
+    g_cfg.spineTilt    = cv_spineTilt.Float();
+    g_cfg.bodyFollow   = cv_bodyFollow.Float();
+    g_cfg.strict       = cv_strict.Bool();
+    g_cfg.collapseDown = cv_collapseDown.Float();
+    g_cfg.shadowMode   = cv_shadowMode.Int();
+    g_cfg.shadowGun    = cv_shadowGun.Bool();
+    g_cfg.debug3p      = cv_debug3p.Bool();
+    g_bonesOn          = cv_diagBones.Bool();
+    g_diagNoCollapse   = cv_diagNoCollapse.Bool();
+    g_diagNoMove       = cv_diagNoMove.Bool();
+
+    // Bone lists decide the bone plan, so a change means the plan is rebuilt on the next draw.
+    std::string hide = cv_hideRoots.String(), collapse = cv_collapseTo.String(), shadow = cv_shadowHide.String();
+    static std::string curHide, curCollapse, curShadow;
+    static bool first = true;
+    if (first || hide != curHide || collapse != curCollapse || shadow != curShadow) {
+        std::lock_guard<std::mutex> planLock(g_planMutex);
+        curHide = hide; curCollapse = collapse; curShadow = shadow; first = false;
+        g_cfg.hideRoots = SplitList(hide);
+        g_cfg.collapseTo = collapse;
+        g_cfg.shadowHideRoots = SplitList(shadow);
+        g_plan.hdr = nullptr; g_shadowPlan.hdr = nullptr; g_fullPlan.hdr = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+// Return address (RVA) of the weapon code that asks "is my owner drawn?" to pick the
+// world-model vs viewmodel muzzle. It gets the game's original answer so tracers and
+// muzzle flashes keep coming from the viewmodel.
+constexpr uintptr_t kRva_Caller_WeaponOwnerCheck = 0x1A7F5F;
+constexpr uintptr_t kRva_Caller_GloveOwnerCheckA = 0x723483; // C_EconWearable::ShouldDraw
+constexpr uintptr_t kRva_Caller_GloveOwnerCheckB = 0x7234C7;
+constexpr uint32_t  kStudio_ShadowDepth = 0x40000000;
+
+bool __fastcall hk_ShouldDraw(void* rend, void* /*edx*/) {
+    bool result = o_ShouldDraw(rend);
+    ++c_sdAll;
+
+    char* ent = EntFromRend(rend);
+    if (ent != LocalPlayer()) return result;
+    SyncConfig();
+    ++c_sdLocal;
+    if (result) ++c_sdOrigTrue;
+    if (!g_mainThread && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_client == kRva_Caller_UpdateVisibility)
+        g_mainThread = GetCurrentThreadId();
+    uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    NoteCaller(ret);
+
+    // The game already wants to draw us (third person, death cam...) -> leave it alone.
+    bool active = g_enabled && IsAlive(ent) && (!result || g_cfg.debug3p);
+    g_fpActive = active;
+    if (!active || result) return result;
+    // Attached items that ask "is my owner drawn?" get the game's normal answer, so they
+    // stay hidden in first person: the world-model gun, and cosmetic gloves
+    // (C_EconWearable::ShouldDraw asks in two places).
+    switch (ret - g_client) {
+    case kRva_Caller_WeaponOwnerCheck:
+    case kRva_Caller_GloveOwnerCheckA:
+    case kRva_Caller_GloveOwnerCheckB:
+        return result;
+    }
+    // Strict: only the visibility update (which puts us in the draw list) and code
+    // running inside our own draw get "yes". Everything else, like the code that picks
+    // first- vs third-person muzzle flash, keeps the game's first-person answer.
+    if (g_cfg.strict && ret - g_client != kRva_Caller_UpdateVisibility && !t_localDrawFlags)
+        return result;
+    ++c_sdForced;
+    return true;
+}
+
+// Bone plan for the local player's current model; returns bone count or 0.
+int EnsurePlan(char* ent) {
+    char* hdr = *reinterpret_cast<char**>(ent + kOff_StudioHdr);
+    if (!hdr) return 0;
+    const char* sh = *reinterpret_cast<char**>(hdr); // CStudioHdr::m_pStudioHdr
+    if (!sh) return 0;
+    std::lock_guard<std::mutex> lock(g_planMutex);
+    if (g_plan.hdr != sh) {
+        if (!BuildPlan(sh, g_plan, g_cfg.hideRoots, g_cfg.collapseTo)) { g_plan.hdr = sh; g_plan.numBones = 0; }
+        if (!BuildPlan(sh, g_shadowPlan, g_cfg.shadowHideRoots, std::string())) { g_shadowPlan.hdr = sh; g_shadowPlan.numBones = 0; }
+        BuildPlan(sh, g_fullPlan, std::vector<std::string>(), std::string()); // no roots: hides nothing
+        d_rigOk = BuildRig(sh);
+        int h = 0; for (bool b : g_plan.hidden) h += b;
+        d_numBones = g_plan.numBones; d_anchor = g_plan.anchor; d_hidden = h;
+    }
+    return g_plan.numBones;
+}
+
+// Push the body back along body yaw and squash the hidden chains onto the anchor.
+float g_drawZFix = 0.0f; // vertical correction for this draw (jitter smoothing)
+float g_drawDuck = 0.0f; // crouch amount for this draw
+float g_drawOrg[3] = {};  // render origin (feet) for this draw
+float g_followYaw = 0.0f; // degrees the legs-view body is turned to face the camera
+float g_hipBlend = 1.0f; // HipBack/HipUp strength: fades to 0 while you're in the air
+
+// ---- HipBack: move the hips back but keep the feet planted (two-bone leg IK) ----
+// Tags per bone: which leg segment it moves with. Built per model from bone names.
+enum { kTagBody = 0, kTagThigh = 1, kTagCalf = 2, kTagFoot = 3 };
+struct LegRig {
+    const char* hdr = nullptr;
+    int thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 };
+    int pelvis = -1, spine0 = -1;
+    std::vector<uint8_t> inSpine;   // spine_0 and everything attached above it
+    std::vector<uint8_t> tag, side;
+    bool ok = false;
+} g_rig;
+
+bool BuildRig(const char* sh) {
+    int num = *reinterpret_cast<const int*>(sh + kHdr_NumBones);
+    int idx = *reinterpret_cast<const int*>(sh + kHdr_BoneIndex);
+    g_rig = LegRig{};
+    g_rig.hdr = sh;
+    if (num <= 0 || num > kMaxBones || idx <= 0) return false;
+    g_rig.tag.assign(num, kTagBody); g_rig.side.assign(num, 0); g_rig.inSpine.assign(num, 0);
+    static const char* names[3][2] = { { "leg_upper_L", "leg_upper_R" }, { "leg_lower_L", "leg_lower_R" }, { "ankle_L", "ankle_R" } };
+    for (int i = 0; i < num; ++i) {
+        const char* bone = sh + idx + i * kBone_Stride;
+        const char* name = bone + *reinterpret_cast<const int*>(bone + kBone_NameIndex);
+        int parent = *reinterpret_cast<const int*>(bone + kBone_Parent);
+        if (parent >= 0 && parent < i) { g_rig.tag[i] = g_rig.tag[parent]; g_rig.side[i] = g_rig.side[parent]; }
+        if (_stricmp(name, "pelvis") == 0) g_rig.pelvis = i;
+        if (parent >= 0 && parent < i) g_rig.inSpine[i] = g_rig.inSpine[parent];
+        if (_stricmp(name, "spine_0") == 0) { g_rig.spine0 = i; g_rig.inSpine[i] = 1; }
+        for (int seg = 0; seg < 3; ++seg)
+            for (int sd = 0; sd < 2; ++sd)
+                if (_stricmp(name, names[seg][sd]) == 0) {
+                    g_rig.tag[i] = static_cast<uint8_t>(kTagThigh + seg); g_rig.side[i] = static_cast<uint8_t>(sd);
+                    (seg == 0 ? g_rig.thigh : seg == 1 ? g_rig.calf : g_rig.foot)[sd] = i;
+                }
+    }
+    g_rig.ok = true;
+    for (int sd = 0; sd < 2; ++sd)
+        if (g_rig.thigh[sd] < 0 || g_rig.calf[sd] < 0 || g_rig.foot[sd] < 0) g_rig.ok = false;
+    return g_rig.ok;
+}
+
+struct V3 { float x, y, z; };
+static V3 Sub(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static V3 Add(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static V3 Mul(V3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 Cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+static float Len(V3 a) { return std::sqrt(Dot(a, a)); }
+static V3 Norm(V3 a) { float l = Len(a); return l > 1e-6f ? Mul(a, 1.0f / l) : V3{ 0, 0, 1 }; }
+static V3 Pos(const Mat34& m) { return { m.m[0][3], m.m[1][3], m.m[2][3] }; }
+
+// Smallest rotation turning unit vector a into unit vector b.
+static void RotBetween(V3 a, V3 b, float R[3][3]) {
+    V3 v = Cross(a, b); float c = Dot(a, b);
+    float k = c > -0.9999f ? 1.0f / (1.0f + c) : 0.0f;
+    float vx[3][3] = { { 0, -v.z, v.y }, { v.z, 0, -v.x }, { -v.y, v.x, 0 } };
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            float vv = 0; for (int t = 0; t < 3; ++t) vv += vx[i][t] * vx[t][j];
+            R[i][j] = (i == j ? 1.0f : 0.0f) + vx[i][j] + vv * k;
+        }
+}
+// m = R * (m - pivotOld) + pivotNew, for rotation and translation.
+static void RotateBone(Mat34& m, const float R[3][3], V3 pivotOld, V3 pivotNew) {
+    Mat34 s = m;
+    float t[3] = { s.m[0][3] - pivotOld.x, s.m[1][3] - pivotOld.y, s.m[2][3] - pivotOld.z };
+    float pn[3] = { pivotNew.x, pivotNew.y, pivotNew.z };
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) m.m[a][b] = R[a][0] * s.m[0][b] + R[a][1] * s.m[1][b] + R[a][2] * s.m[2][b];
+        m.m[a][3] = pn[a] + R[a][0] * t[0] + R[a][1] * t[1] + R[a][2] * t[2];
+    }
+}
+
+void ApplyHipBack(Mat34* m, int n, float yawDeg) {
+    if (!g_rig.ok || static_cast<int>(g_rig.tag.size()) < n) return;
+    float yaw = yawDeg * 3.14159265f / 180.0f;
+    float w = g_hipBlend;                       // 0 in the air, 1 on the ground
+    if (w <= 0.001f) return;
+    V3 fwd = { std::cos(yaw), std::sin(yaw), 0.0f };
+    V3 d = { -fwd.x * g_cfg.hipBack * w, -fwd.y * g_cfg.hipBack * w, 0.0f };
+    static Mat34 orig[kMaxBones];
+    std::memcpy(orig, m, sizeof(Mat34) * n);
+    // Standing legs are almost straight, so moving the hips back alone would pull the
+    // feet off their spot. Lower the hips just enough that each foot stays as far from
+    // its hip as before (the knees bend a little instead).
+    float drop = 0.0f;
+    for (int sd = 0; g_cfg.hipDrop && sd < 2; ++sd) {
+        int ti = g_rig.thigh[sd], fi = g_rig.foot[sd];
+        if (ti >= n || fi >= n) continue;
+        V3 hip = Pos(orig[ti]), foot = Pos(orig[fi]);
+        float dist0 = Len(Sub(foot, hip));
+        V3 p = Sub(foot, Add(hip, d));
+        float horiz2 = p.x * p.x + p.y * p.y;
+        if (horiz2 < dist0 * dist0) drop = std::max(drop, -std::sqrt(dist0 * dist0 - horiz2) - p.z);
+    }
+    d.z = (g_cfg.hipUp - std::min(drop, 12.0f)) * w;
+    // Body (and hips) move back.
+    for (int i = 0; i < n; ++i)
+        if (g_rig.tag[i] == kTagBody) { m[i].m[0][3] += d.x; m[i].m[1][3] += d.y; m[i].m[2][3] += d.z; }
+    for (int sd = 0; sd < 2; ++sd) {
+        int ti = g_rig.thigh[sd], ci = g_rig.calf[sd], fi = g_rig.foot[sd];
+        if (ti >= n || ci >= n || fi >= n) continue;
+        V3 H = Pos(orig[ti]), K = Pos(orig[ci]), A = Pos(orig[fi]);
+        V3 H2 = Add(H, d);
+        float L1 = Len(Sub(K, H)), L2 = Len(Sub(A, K));
+        V3 toA = Sub(A, H2); float dist = Len(toA);
+        V3 u = Norm(toA);
+        float maxd = (L1 + L2) * 0.999f;
+        V3 A2 = A;
+        if (dist > maxd) { dist = maxd; A2 = Add(H2, Mul(u, dist)); } // can't reach: foot follows a bit
+        float a = (L1 * L1 - L2 * L2 + dist * dist) / (2.0f * dist);
+        float h = std::sqrt(std::max(L1 * L1 - a * a, 0.0f));
+        // Knee direction: where the knee pointed relative to the original hip-foot line
+        // (forward), re-squared against the new line, so it keeps bending the same way.
+        // Use the animation's knee direction only while it clearly points forward;
+        // otherwise (nearly straight leg, where it flips from frame to frame) always
+        // bend forward. That flip is what made the legs kick around.
+        V3 u0 = Norm(Sub(A, H));
+        V3 bend = Sub(K, H);
+        bend = Sub(bend, Mul(u0, Dot(bend, u0)));
+        if (Len(bend) < 1.0f || Dot(bend, fwd) <= 0.0f) bend = fwd;
+        bend = Sub(bend, Mul(u, Dot(bend, u)));
+        if (Len(bend) < 1e-3f) bend = Cross(u, Cross(fwd, u));
+        bend = Norm(bend);
+        V3 K2 = Add(H2, Add(Mul(u, a), Mul(bend, h)));
+        float R1[3][3], R2[3][3];
+        RotBetween(Norm(Sub(K, H)), Norm(Sub(K2, H2)), R1);
+        RotBetween(Norm(Sub(A, K)), Norm(Sub(A2, K2)), R2);
+        V3 footMove = Sub(A2, A);
+        for (int i = 0; i < n; ++i) {
+            if (g_rig.side[i] != sd) continue;
+            switch (g_rig.tag[i]) {
+            case kTagThigh: m[i] = orig[i]; RotateBone(m[i], R1, H, H2); break;
+            case kTagCalf:  m[i] = orig[i]; RotateBone(m[i], R2, K, K2); break;
+            case kTagFoot:  m[i] = orig[i];                              // planted, not tilted
+                            m[i].m[0][3] += footMove.x; m[i].m[1][3] += footMove.y; m[i].m[2][3] += footMove.z; break;
+            }
+        }
+    }
+}
+// shift: 0 = none, 1 = legs (back + down + jitter fix), 2 = shadow (back only)
+enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2 };
+void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) {
+    if (plan.numBones == 0) return;
+    if (n > plan.numBones) n = plan.numBones;
+    bool legs = shift == kShiftLegs;
+    if (legs && g_diagNoMove) shift = kShiftNone;
+    // Turn the whole body around the feet to face where the camera looks. CS:GO's body
+    // only catches up with the view after you turn ~60 degrees; CS2's legs follow at once.
+    if (legs && g_followYaw != 0.0f) {
+        float a = g_followYaw * 3.14159265f / 180.0f, c = std::cos(a), sn = std::sin(a);
+        float R[3][3] = { { c, -sn, 0 }, { sn, c, 0 }, { 0, 0, 1 } };
+        V3 o = { g_drawOrg[0], g_drawOrg[1], g_drawOrg[2] };
+        for (int i = 0; i < n; ++i) RotateBone(m[i], R, o, o);
+        yawDeg += g_followYaw;
+    }
+    if (shift == kShiftLegs && g_cfg.hipBack != 0.0f) ApplyHipBack(m, n, yawDeg);
+    // Bend the torso back from the bottom of the spine, so the part you can see (the
+    // belly, with HideRoots set higher up) leans away from the camera like in CS2.
+    if (shift == kShiftLegs && g_cfg.spineTilt != 0.0f && g_rig.ok && g_rig.spine0 >= 0 && g_rig.spine0 < n &&
+        static_cast<int>(g_rig.inSpine.size()) >= n) {
+        float yaw = yawDeg * 3.14159265f / 180.0f, th = g_cfg.spineTilt * 3.14159265f / 180.0f;
+        float f[3] = { std::cos(yaw), std::sin(yaw), 0.0f }, z[3] = { 0, 0, 1 };
+        float c = std::cos(th) - 1.0f, sn = std::sin(th);
+        float R[3][3];
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                R[a][b] = (a == b ? 1.0f : 0.0f) + c * (f[a] * f[b] + z[a] * z[b]) + sn * (z[a] * f[b] - f[a] * z[b]);
+        V3 at = Pos(m[g_rig.spine0]);
+        for (int i = 0; i < n; ++i)
+            if (g_rig.inSpine[i]) RotateBone(m[i], R, at, at);
+    }
+    // Tip the pelvis back around its own joint. The waist ring is skinned to it, so the
+    // cut-off opening turns away from the camera instead of facing straight up.
+    if (shift == kShiftLegs && g_cfg.pelvisTilt != 0.0f && g_rig.ok && g_rig.pelvis >= 0 && g_rig.pelvis < n) {
+        float yaw = yawDeg * 3.14159265f / 180.0f, th = g_cfg.pelvisTilt * 3.14159265f / 180.0f;
+        float f[3] = { std::cos(yaw), std::sin(yaw), 0.0f }, z[3] = { 0, 0, 1 };
+        float c = std::cos(th) - 1.0f, sn = std::sin(th);
+        float R[3][3];
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b)
+                R[a][b] = (a == b ? 1.0f : 0.0f) + c * (f[a] * f[b] + z[a] * z[b]) + sn * (z[a] * f[b] - f[a] * z[b]);
+        Mat34& p = m[g_rig.pelvis];
+        V3 at = Pos(p);
+        RotateBone(p, R, at, at);
+    }
+    if (shift != kShiftNone) {
+    float yaw = yawDeg * 3.14159265f / 180.0f;
+    float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck : 0.0f);
+    float dx = -std::cos(yaw) * back;
+    float dy = -std::sin(yaw) * back;
+    float dz = shift == kShiftLegs ? -g_cfg.down + g_drawZFix : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        m[i].m[0][3] += dx; m[i].m[1][3] += dy; m[i].m[2][3] += dz;
+    }
+    }
+    if (legs && g_diagNoCollapse) return;
+    int anchor = plan.anchor < n ? plan.anchor : 0;
+    float ax = m[anchor].m[0][3], ay = m[anchor].m[1][3], az = m[anchor].m[2][3] - (&plan == &g_plan ? g_cfg.collapseDown : 0.0f);
+    for (int i = 0; i < n; ++i) {
+        if (!plan.hidden[i]) continue;
+        // Shrink to 1/1000 instead of zeroing: a zero matrix can't be inverted, and
+        // NaNs from it (eyes, lighting, decals) may break other rendering like tracers.
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) m[i].m[r][c] *= 0.001f;
+        m[i].m[0][3] = ax; m[i].m[1][3] = ay; m[i].m[2][3] = az;
+    }
+}
+
+// A hidden bone with a tiny 3x3 means this array was already edited.
+bool AlreadyEdited(const Mat34* m, int n, const BonePlan& plan) {
+    if (n > plan.numBones) n = plan.numBones;
+    for (int i = 0; i < n; ++i) {
+        if (!plan.hidden[i]) continue;
+        const Mat34& b = m[i];
+        float s = 0.0f;
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) s += std::fabs(b.m[r][c]);
+        return s < 0.05f; // a real bone is ~3 here, a shrunk one ~0.005
+    }
+    return true;
+}
+
+// Set only while the local player is drawn with edited bones.
+thread_local const BonePlan* t_drawPlan = nullptr;
+thread_local int             t_drawShift = kShiftNone;
+// The player's cache while it holds edited bones (for child bone-merge guards).
+thread_local Mat34*          t_editCache = nullptr;
+thread_local const Mat34*    t_editSaved = nullptr;
+thread_local const Mat34*    t_editEdited = nullptr;
+thread_local int             t_editN = 0;
+float g_drawYaw = 0.0f;
+
+// The game's own bone cache is never modified permanently: hitboxes, attachments,
+// shadows and effects keep the real skeleton. Only arrays handed out during the
+// main-view draw get edited.
+bool __fastcall hk_SetupBones(void* rend, void* /*edx*/, Mat34* out, int maxBones, int mask, float time) {
+    bool ok = o_SetupBones(rend, out, maxBones, mask, time);
+    char* ent = EntFromRend(rend);
+    if (ent != LocalPlayer()) return ok;
+    if (time > g_lastBoneTime.load()) g_lastBoneTime = time;
+    if (!ok || !t_drawPlan || !out) return ok;
+    ++c_sbLocal;
+    int n = EnsurePlan(ent);
+    if (n > maxBones) n = maxBones;
+    if (n <= 0 || AlreadyEdited(out, n, *t_drawPlan)) return ok;
+    ApplyEdits(out, n, g_drawYaw, *t_drawPlan, t_drawShift);
+    ++c_sbApplied;
+    return ok;
+}
+
+std::atomic<long> c_dmMain{0}, c_dmShadow{0};
+std::atomic<float> d_duck{0}, d_zfix{0};
+std::atomic<int>   d_alpha{255};
+std::atomic<uint32_t> d_mainFlags{0}, d_shadowFlags{0};
+
+int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t* instance) {
+    char* ent = EntFromRend(rend);
+    if (ent != LocalPlayer()) return o_DrawModel(rend, flags, instance);
+    ++c_dmLocal;
+    SyncConfig();
+    if (!g_mainThread) g_mainThread = GetCurrentThreadId(); // view rendering runs on the main thread
+
+    // C_CSPlayer::DrawModel only draws if bit 0 of entity+0x274 is set (set by the
+    // game's visibility update). Force it for the local player while legs are active.
+    uint32_t* visFlags = reinterpret_cast<uint32_t*>(ent + 0x274);
+    uint32_t savedVis = *visFlags;
+    bool forceVis = g_fpActive && !(savedVis & 1);
+    if (forceVis) { *visFlags = savedVis | 1; ++c_flagForced; }
+
+    // Main view: temporarily swap in an edited copy of the bone cache, then put the
+    // real bones back. Shadow-depth passes see the untouched body.
+    static Mat34 saved[kMaxBones], edited[kMaxBones];
+    bool shadow = (flags & kStudio_ShadowDepth) != 0;
+    if (shadow) { ++c_dmShadow; d_shadowFlags |= flags; } else { ++c_dmMain; d_mainFlags |= flags; }
+
+    Mat34* cache = *reinterpret_cast<Mat34**>(ent + kOff_BoneArray);
+    int n = 0;
+    // Own shadow in first person: skip it, use the legs-only body, or the full body.
+    // (A full-body shadow also shades the viewmodel, since the head sits at the camera.)
+    if (shadow && g_fpActive && g_cfg.shadowMode == 0) {
+        if (forceVis) *visFlags = (*visFlags & ~1u) | (savedVis & 1);
+        return 0;
+    }
+    // Which edit this pass gets: main view = legs; shadow = by ShadowMode.
+    const BonePlan* plan = nullptr; int shift = kShiftNone;
+    int shadowShift = kShiftNone;
+    if (!shadow)                      { plan = &g_plan; shift = kShiftLegs; }
+    else if (g_cfg.shadowMode == 1)   { plan = &g_plan; shift = kShiftLegs; }
+    else if (g_cfg.shadowMode == 3)   { plan = &g_shadowPlan; shift = shadowShift; }
+    else if (g_cfg.shadowMode == 2 && shadowShift) { plan = &g_fullPlan; shift = shadowShift; }
+    bool edit = g_fpActive && g_bonesOn && plan && cache && (n = EnsurePlan(ent)) > 0 && plan->numBones > 0;
+    uint8_t fadedInst[16] = {};   // our copy of RenderableInstance_t with a lower alpha
+    const uint8_t* drawInst = instance;
+    if (edit) {
+        if (const float* ang = o_GetRenderAngles(rend)) g_drawYaw = ang[1];
+        g_followYaw = 0.0f;
+        if (const float* o = o_GetRenderOrigin(rend)) {
+            g_drawOrg[0] = o[0]; g_drawOrg[1] = o[1]; g_drawOrg[2] = o[2];
+            if (!shadow && g_cfg.bodyFollow > 0.0f) {
+                const float* fw = reinterpret_cast<const float*>(g_client + kRva_MainViewForward);
+                if (fw[0] * fw[0] + fw[1] * fw[1] > 1e-4f) {
+                    float viewYaw = std::atan2(fw[1], fw[0]) * 180.0f / 3.14159265f;
+                    float dy = std::fmod(viewYaw - g_drawYaw + 540.0f, 360.0f) - 180.0f;
+                    g_followYaw = dy * std::min(g_cfg.bodyFollow, 1.0f);
+                }
+            }
+        }
+
+        // Jitter smoothing: the camera height moves every frame, the body animation only
+        // on ticks. Track (eye - anchor) with a low-pass filter and cancel the fast part.
+        g_drawZFix = 0.0f;
+        const float* org = o_GetRenderOrigin(rend);
+        int anchor = g_plan.anchor < n ? g_plan.anchor : 0;
+        if (org && g_cfg.heightSmooth > 0.0f) {
+            static LARGE_INTEGER freq{}, lastT{};
+            static float smoothGap = 0.0f;
+            static bool  haveGap = false;
+            if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            float dt = lastT.QuadPart ? float(now.QuadPart - lastT.QuadPart) / float(freq.QuadPart) : 0.0f;
+            float eyeZ = org[2] + *reinterpret_cast<float*>(ent + kOff_ViewOffsetZ);
+            float gap  = eyeZ - cache[anchor].m[2][3];
+            if (!haveGap || dt > 0.5f) { smoothGap = gap; haveGap = true; }
+            else if (dt > 0.0005f) {   // once per frame, not per extra render pass
+                float k = 1.0f - std::exp(-dt / g_cfg.heightSmooth);
+                smoothGap += (gap - smoothGap) * k;
+            }
+            if (dt > 0.0005f || !lastT.QuadPart) lastT = now;
+            g_drawZFix = gap - smoothGap;
+            if (g_drawZFix >  12.0f) g_drawZFix =  12.0f;
+            if (g_drawZFix < -12.0f) g_drawZFix = -12.0f;
+        }
+
+        // Crouch fade, like CS2: the further down you are, the more see-through the legs.
+        float duck = *reinterpret_cast<float*>(ent + kOff_DuckAmount);
+        if (duck < 0.0f) duck = 0.0f; if (duck > 1.0f) duck = 1.0f;
+        g_drawDuck = duck;
+        // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
+
+
+        // Fade the hip offset out in the air (jumping/falling poses fight the leg solve)
+        // and back in on landing.
+        if (!shadow) {
+            static LARGE_INTEGER bf{}, bt{};
+            if (!bf.QuadPart) QueryPerformanceFrequency(&bf);
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            float dt = bt.QuadPart ? float(now.QuadPart - bt.QuadPart) / float(bf.QuadPart) : 1.0f;
+            bt = now;
+            bool onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
+            float k = std::min(1.0f, dt / 0.12f);
+            g_hipBlend += ((onGround ? 1.0f : 0.0f) - g_hipBlend) * k;
+        }
+        float a = 1.0f + (g_cfg.crouchAlpha - 1.0f) * duck;
+        if (instance && a < 0.999f) {
+            fadedInst[0] = static_cast<uint8_t>(instance[0] * a);
+            drawInst = fadedInst;
+        }
+        d_duck = duck; d_zfix = g_drawZFix; d_alpha = drawInst ? drawInst[0] : -1;
+
+        // Build every bone now, with the real skeleton. Otherwise the draw may build the
+        // missing ones from our edited parents, and those (plus attachments like the gun
+        // muzzle, which tracers start from) would stay wrong for the rest of the frame.
+        if (g_lastBoneTime.load() > 0.0f) { o_SetupBones(rend, nullptr, kMaxBones, 0x0007FF00, g_lastBoneTime.load()); ++c_preSetup; }
+        if (Mat34* c2 = *reinterpret_cast<Mat34**>(ent + kOff_BoneArray)) cache = c2;
+
+        std::memcpy(saved, cache, sizeof(Mat34) * n);
+        ApplyEdits(cache, n, g_drawYaw, *plan, shift);
+        std::memcpy(edited, cache, sizeof(Mat34) * n);
+        t_drawPlan = plan; t_drawShift = shift;
+        t_editCache = cache; t_editSaved = saved; t_editEdited = edited; t_editN = n;
+    }
+
+    int prevFlags = t_localDrawFlags;
+    t_localDrawFlags = flags | 1;
+    int r = o_DrawModel(rend, flags, drawInst);
+    t_localDrawFlags = prevFlags;
+
+    if (edit) {
+        t_drawPlan = nullptr;
+        t_editCache = nullptr;
+        // Always put the real bones back. If the game rebuilt some during the draw, it
+        // built them from our edited ones, so they can't be trusted.
+        if (std::memcmp(cache, edited, sizeof(Mat34) * n) != 0) ++c_rebuiltInDraw;
+        std::memcpy(cache, saved, sizeof(Mat34) * n);
+    }
+    if (forceVis) *visFlags = (*visFlags & ~1u) | (savedVis & 1);
+    if (r) ++c_dmDrew;
+    return r;
+}
+
+// The third-person gun: hidden in the main view (the viewmodel is there instead), but
+// drawn in shadow passes so the shadow holds the weapon.
+std::atomic<long> c_wmShadowDrew{0}, c_wmMainSkipped{0}, c_wmVisForced{0}, c_wmChildForced{0}, c_wmRecheckForced{0}, c_wmNoDrawCleared{0};
+std::atomic<long> c_wmSdAll{0}, c_wmSdLocal{0}, c_wmDmAll{0}, c_wmDmLocal{0};
+CallerTally g_wmCallers[8];
+
+bool __fastcall hk_WM_ShouldDraw(void* rend, void* /*edx*/) {
+    bool result = o_WM_ShouldDraw(rend);
+    if (!g_cfg.shadowGun) return result;
+    ++c_wmSdAll;
+    char* wm = EntFromRend(rend);
+    if (!WorldModelIsLocal(wm)) return result;
+    ++c_wmSdLocal;
+    uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_client;
+    {
+        std::lock_guard<std::mutex> l(g_callerMutex);
+        for (auto& c : g_wmCallers) {
+            if (c.rva == rva) { ++c.n; break; }
+            if (c.n == 0) { c.rva = rva; c.n = 1; break; }
+        }
+    }
+    if (result || !g_fpActive) return result;
+
+    // Only the visibility update gets "yes", so effects code (tracers, muzzle flash)
+    // still sees the gun as hidden and keeps using the viewmodel.
+    if (rva == kRva_Caller_UpdateVisibility && !g_cfg.strict) { ++c_wmVisForced; return true; }
+
+    // C_CSPlayer draws its attached children (gun, gloves) itself, from its own draw
+    // function, and drops any child whose ShouldDraw says no. During our shadow pass,
+    // say yes so the gun goes into the shadow; the main view keeps the normal "no".
+    if (rva == kRva_Caller_PlayerChildren && (t_localDrawFlags & kStudio_ShadowDepth) && WorldModelIsActiveLocal(wm) &&
+        (g_cfg.shadowMode == 2 || g_cfg.shadowMode == 3)) {
+        ++c_wmChildForced;
+        return true;
+    }
+    if (rva == kRva_Caller_WMDrawRecheck && t_wmShadowDraw) { ++c_wmRecheckForced; return true; }
+    return result;
+}
+
+// The player draws its attached items (gun, gloves...) from inside its own DrawModel,
+// while its cache holds the edited legs-only bones. Their bone-merge would copy the
+// collapsed hands, and the gun's muzzle (tracers) would end up broken. So while an
+// attached item sets up its bones, put the player's real bones back for the duration.
+std::atomic<long> c_childGuard{0};
+bool ChildSetupBones(SetupBones_t orig, void* rend, Mat34* out, int maxBones, int mask, float time) {
+    Mat34* cache = t_editCache;
+    if (!cache) return orig(rend, out, maxBones, mask, time);
+    ++c_childGuard;
+    int n = t_editN;
+    const BonePlan* plan = t_drawPlan;
+    std::memcpy(cache, t_editSaved, sizeof(Mat34) * n);
+    t_drawPlan = nullptr; t_editCache = nullptr;
+    bool ok = orig(rend, out, maxBones, mask, time);
+    t_drawPlan = plan; t_editCache = cache;
+    if (std::memcmp(cache, t_editSaved, sizeof(Mat34) * n) == 0)
+        std::memcpy(cache, t_editEdited, sizeof(Mat34) * n);
+    return ok;
+}
+bool __fastcall hk_WM_SetupBones(void* rend, void*, Mat34* out, int maxBones, int mask, float time) {
+    return ChildSetupBones(o_WM_SetupBones, rend, out, maxBones, mask, time);
+}
+bool __fastcall hk_Wear_SetupBones(void* rend, void*, Mat34* out, int maxBones, int mask, float time) {
+    return ChildSetupBones(o_Wear_SetupBones, rend, out, maxBones, mask, time);
+}
+
+// Cosmetic gloves are drawn along with the player and copy its real (unedited) hand
+// bones, so they'd float where the hidden hands are. Skip them in first person.
+std::atomic<long> c_wearLocal{0}, c_wearSkipped{0};
+
+int __fastcall hk_Wear_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t* instance) {
+    if (g_fpActive) {
+        char* ent = EntFromRend(rend);
+        char* lp  = LocalPlayer();
+        if (lp && (EntFromHandle(*reinterpret_cast<uint32_t*>(ent + kOff_Wear_OwnerHandle)) == lp ||
+                   EntFromHandle(*reinterpret_cast<uint32_t*>(ent + kOff_Wear_OtherHandle)) == lp)) {
+            ++c_wearLocal;
+            bool shadow = (flags & kStudio_ShadowDepth) != 0;
+            // Keep them in a full-body shadow; everywhere else they'd float.
+            if (!(shadow && g_cfg.shadowMode == 2)) { ++c_wearSkipped; return 0; }
+        }
+    }
+    return o_Wear_DrawModel(rend, flags, instance);
+}
+
+// CS:GO draws world-model guns through the fast model path, which never calls DrawModel.
+// Returning null here sends the local player's gun down the normal path instead.
+std::atomic<long> c_wmSlowPath{0};
+void* __fastcall hk_WM_GetModelRenderable(void* rend, void* /*edx*/) {
+    if (g_cfg.shadowGun && g_fpActive && WorldModelIsLocal(EntFromRend(rend))) { ++c_wmSlowPath; return nullptr; }
+    return o_WM_GetModelRenderable(rend);
+}
+
+int __fastcall hk_WM_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t* instance) {
+    char* wm = EntFromRend(rend);
+    if (!g_cfg.shadowGun) return o_WM_DrawModel(rend, flags, instance);
+    ++c_wmDmAll;
+    if (!WorldModelIsLocal(wm)) return o_WM_DrawModel(rend, flags, instance);
+    ++c_wmDmLocal;
+    if (!g_fpActive) return o_WM_DrawModel(rend, flags, instance);
+    if (!(flags & kStudio_ShadowDepth)) { ++c_wmMainSkipped; return 0; }
+    if (g_cfg.shadowMode != 2 && g_cfg.shadowMode != 3) return 0; // shadow has no arms to hold it
+    if (!WorldModelIsActiveLocal(wm)) return 0;                     // only the gun in your hands
+    uint32_t* visFlags = reinterpret_cast<uint32_t*>(wm + 0x274);
+    uint32_t saved = *visFlags;
+    *visFlags = saved | 1;
+    // The gun's DrawModel bails out if EF_NODRAW (0x20 in m_fEffects, entity+0xF0) is
+    // set, then asks ShouldDraw again. Clear the one and answer yes to the other, only
+    // for this shadow draw.
+    uint32_t* effects = reinterpret_cast<uint32_t*>(wm + 0xF0);
+    uint32_t savedFx = *effects;
+    if (savedFx & 0x20) { *effects = savedFx & ~0x20u; ++c_wmNoDrawCleared; }
+    t_wmShadowDraw = true;
+    int r = o_WM_DrawModel(rend, flags, instance);
+    t_wmShadowDraw = false;
+    *effects = (*effects & ~0x20u) | (savedFx & 0x20);
+    *visFlags = (*visFlags & ~1u) | (saved & 1);
+    if (r) ++c_wmShadowDrew;
+    return r;
+}
+
+// Once-per-second status line, only while cl_fp_legs_debug is 1.
+DWORD WINAPI DebugThread(LPVOID) {
+    DWORD last = GetTickCount();
+    for (;;) {
+        Sleep(250);
+        if (GetTickCount() - last < 1000) continue;
+        last = GetTickCount();
+        if (!cv_debug.Bool()) continue;
+        char* lp = LocalPlayer();
+        Log("[fplegs] %s | local=%p alive=%d | ShouldDraw all=%ld local=%ld origTrue=%ld forced=%ld | "
+            "SetupBones local=%ld applied=%ld | DrawModel local=%ld drew=%ld | bones=%d anchor=%d hidden=%d | "
+            "fx=%08x a28=%08x b68=%d b69=%d | rh=%04x vis=%08x flagForced=%ld | draws main=%ld shadow=%ld mainFlags=%08x shadowFlags=%08x | duck=%.2f zfix=%.2f alpha=%d\n",
+            g_enabled ? "ON " : "OFF", lp, lp ? IsAlive(lp) : -1,
+            c_sdAll.exchange(0), c_sdLocal.exchange(0), c_sdOrigTrue.exchange(0), c_sdForced.exchange(0),
+            c_sbLocal.exchange(0), c_sbApplied.exchange(0), c_dmLocal.exchange(0), c_dmDrew.exchange(0),
+            d_numBones.load(), d_anchor.load(), d_hidden.load(),
+            lp ? *reinterpret_cast<uint32_t*>(lp + 0xF0) : 0, lp ? *reinterpret_cast<uint32_t*>(lp + 0xA28) : 0,
+            lp ? lp[0x9968] : -1, lp ? lp[0x9969] : -1,
+            lp ? *reinterpret_cast<uint16_t*>(lp + 0x272) : 0, lp ? *reinterpret_cast<uint32_t*>(lp + 0x274) : 0,
+            c_flagForced.exchange(0), c_dmMain.exchange(0), c_dmShadow.exchange(0),
+            d_mainFlags.exchange(0), d_shadowFlags.exchange(0),
+            d_duck.load(), d_zfix.load(), d_alpha.load());
+        {
+            std::lock_guard<std::mutex> l(g_callerMutex);
+            Log("         ShouldDraw callers:");
+            for (auto& c : g_callers) if (c.n) Log(" %06x x%ld", static_cast<unsigned>(c.rva), c.n);
+            Log("\n");
+            for (auto& c : g_callers) c = CallerTally{};
+        }
+        {
+            Log("         bones: preSetup=%ld rebuiltDuringDraw=%ld legIK=%s\n", c_preSetup.exchange(0), c_rebuiltInDraw.exchange(0),
+                d_rigOk.load() == 1 ? "ok" : d_rigOk.load() == 0 ? "bones not found" : "-");
+            Log("         gloves: local draws=%ld skipped=%ld | child bone guard=%ld\n", c_wearLocal.exchange(0), c_wearSkipped.exchange(0), c_childGuard.exchange(0));
+            Log("         gun: ShouldDraw all=%ld local=%ld | DrawModel all=%ld local=%ld | visForced=%ld childForced=%ld recheck=%ld nodrawCleared=%ld slowPath=%ld shadowDrew=%ld mainSkipped=%ld | callers:",
+                c_wmSdAll.exchange(0), c_wmSdLocal.exchange(0), c_wmDmAll.exchange(0), c_wmDmLocal.exchange(0),
+                c_wmVisForced.exchange(0), c_wmChildForced.exchange(0), c_wmRecheckForced.exchange(0), c_wmNoDrawCleared.exchange(0), c_wmSlowPath.exchange(0), c_wmShadowDrew.exchange(0), c_wmMainSkipped.exchange(0));
+            std::lock_guard<std::mutex> l(g_callerMutex);
+            for (auto& c : g_wmCallers) if (c.n) Log(" %06x x%ld", static_cast<unsigned>(c.rva), c.n);
+            for (auto& c : g_wmCallers) c = CallerTally{};
+            Log("\n");
+        }
+    }
+}
+// hook into the game
+void Fail(const char* msg) {
+    Log("[fplegs] STOPPED: %s\n", msg);
+}
+
+bool PatchSlot(uintptr_t* vt, int slot, void* hook) {
+    DWORD old;
+    if (!VirtualProtect(&vt[slot], sizeof(uintptr_t), PAGE_READWRITE, &old)) return false;
+    vt[slot] = reinterpret_cast<uintptr_t>(hook);
+    VirtualProtect(&vt[slot], sizeof(uintptr_t), old, &old);
+    return true;
+}
+
+// Fills the convars' defaults from the "fplegs" block of config.txt.
+void ApplyConfigDefaults() {
+    const GCConfig& gc = GetConfig();
+    for (Var* v : g_vars) {
+        std::string_view key = v->name;
+        key.remove_prefix(sizeof("cl_fp_legs_") - 1);
+        for (const auto& kv : gc.m_fpLegsOverrides)
+            if (kv.first == key) { v->defaultValue = kv.second.c_str(); break; }
+    }
+}
+
+DWORD WINAPI InitThread(LPVOID) {
+    Log("[fplegs] build 26 (convars) starting, waiting for client.dll...\n");
+
+    for (int i = 0; i < 3000 && !(g_client = reinterpret_cast<uintptr_t>(GetModuleHandleA("client.dll"))); ++i)
+        Sleep(100);
+    if (!g_client) { Fail("client.dll not loaded."); return 0; }
+
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_client);
+    auto nt  = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_client + dos->e_lfanew);
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp || nt->OptionalHeader.SizeOfImage != kExpectedImageSize) {
+        Fail("This client.dll is a different build than the one fplegs was made for. Nothing was changed.");
+        return 0;
+    }
+
+    auto vt = reinterpret_cast<uintptr_t*>(g_client + kRva_CSPlayer_RenderableVT);
+    if (vt[kSlot_ShouldDraw] != g_client + kRva_ShouldDraw || vt[kSlot_SetupBones] != g_client + kRva_SetupBones) {
+        Fail("Unexpected C_CSPlayer vtable contents (already hooked by something else?). Nothing was changed.");
+        return 0;
+    }
+
+    auto wvt = reinterpret_cast<uintptr_t*>(g_client + kRva_WorldModel_RenderableVT);
+    bool wmOk = wvt[kSlot_ShouldDraw] == g_client + kRva_WM_ShouldDraw &&
+                wvt[kSlot_DrawModel]  == g_client + kRva_WM_DrawModel &&
+                wvt[kSlot_GetClientModelRenderable] == g_client + kRva_WM_GetModelRenderable;
+
+    // Until the convars exist (or if registering them fails) the hooks run on the
+    // defaults from config.txt.
+    ApplyConfigDefaults();
+    SyncConfig(true);
+
+    o_GetRenderAngles = reinterpret_cast<GetRenderAngles_t>(vt[kSlot_GetRenderAngles]);
+    o_GetRenderOrigin = reinterpret_cast<GetRenderOrigin_t>(vt[kSlot_GetRenderOrigin]);
+    o_ShouldDraw      = reinterpret_cast<ShouldDraw_t>(vt[kSlot_ShouldDraw]);
+    o_SetupBones      = reinterpret_cast<SetupBones_t>(vt[kSlot_SetupBones]);
+    o_DrawModel       = reinterpret_cast<DrawModel_t>(vt[kSlot_DrawModel]);
+
+    if (!PatchSlot(vt, kSlot_SetupBones, reinterpret_cast<void*>(&hk_SetupBones)) ||
+        !PatchSlot(vt, kSlot_DrawModel, reinterpret_cast<void*>(&hk_DrawModel)) ||
+        !PatchSlot(vt, kSlot_ShouldDraw, reinterpret_cast<void*>(&hk_ShouldDraw))) {
+        Fail("Failed to patch the vtable.");
+        return 0;
+    }
+
+    auto wearVt = reinterpret_cast<uintptr_t*>(g_client + kRva_Wearable_RenderableVT);
+    if (wearVt[kSlot_DrawModel] == g_client + kRva_Wear_DrawModel) {
+        o_Wear_DrawModel = reinterpret_cast<DrawModel_t>(wearVt[kSlot_DrawModel]);
+        PatchSlot(wearVt, kSlot_DrawModel, reinterpret_cast<void*>(&hk_Wear_DrawModel));
+        Log("[fplegs] glove (C_EconWearable) hook installed.\n");
+    } else {
+        Log("[fplegs] C_EconWearable vtable unexpected; gloves not handled.\n");
+    }
+
+    if (wvt[kSlot_SetupBones] == g_client + kRva_WM_SetupBones) {
+        o_WM_SetupBones = reinterpret_cast<SetupBones_t>(wvt[kSlot_SetupBones]);
+        PatchSlot(wvt, kSlot_SetupBones, reinterpret_cast<void*>(&hk_WM_SetupBones));
+        Log("[fplegs] gun bone-merge guard installed.\n");
+    }
+    if (wearVt[kSlot_SetupBones] == g_client + kRva_Wear_SetupBones) {
+        o_Wear_SetupBones = reinterpret_cast<SetupBones_t>(wearVt[kSlot_SetupBones]);
+        PatchSlot(wearVt, kSlot_SetupBones, reinterpret_cast<void*>(&hk_Wear_SetupBones));
+        Log("[fplegs] glove bone-merge guard installed.\n");
+    }
+
+    // The gun hooks are always installed when the vtable matches; they only act while
+    // cl_fp_legs_shadow_gun is 1.
+    if (wmOk) {
+        o_WM_ShouldDraw = reinterpret_cast<ShouldDraw_t>(wvt[kSlot_ShouldDraw]);
+        o_WM_DrawModel  = reinterpret_cast<DrawModel_t>(wvt[kSlot_DrawModel]);
+        o_WM_GetModelRenderable = reinterpret_cast<GetModelRenderable_t>(wvt[kSlot_GetClientModelRenderable]);
+        PatchSlot(wvt, kSlot_GetClientModelRenderable, reinterpret_cast<void*>(&hk_WM_GetModelRenderable));
+        PatchSlot(wvt, kSlot_DrawModel,  reinterpret_cast<void*>(&hk_WM_DrawModel));
+        PatchSlot(wvt, kSlot_ShouldDraw, reinterpret_cast<void*>(&hk_WM_ShouldDraw));
+        Log("[fplegs] weapon world model hooks installed.\n");
+    } else {
+        Log("[fplegs] unexpected weapon world model vtable; shadow gun unavailable.\n");
+    }
+
+    Log("[fplegs] hooks installed. client.dll at %p.\n", reinterpret_cast<void*>(g_client));
+
+    // Console variables, registered last: this waits for the client dll to finish its own
+    // cvar registration first.
+    constexpr int kNumVars = static_cast<int>(sizeof(g_vars) / sizeof(g_vars[0]));
+    if (!GetConfig().m_fpLegsConvars) {
+        Log("[fplegs] console variables disabled in config.txt, running on its fplegs block.\n");
+    } else if (FpCvar::Register(g_vars, kNumVars)) {
+        Log("[fplegs] registered %d console variables, see cl_fp_legs_enable and friends.\n", kNumVars);
+        SyncConfig(true);
+    } else {
+        Log("[fplegs] console variables unavailable, running on the defaults from config.txt.\n");
+    }
+    DebugThread(nullptr); // this thread has nothing else to do
+    return 0;
+}
+
+}
+
+void FpLegsStart() {
+    if (!GetConfig().m_fpLegsEnabled) return;
+    if (HANDLE t = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr)) CloseHandle(t);
+}
+
+#else // not 32-bit msvc
+
+void FpLegsStart() {}
+
+#endif

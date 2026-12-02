@@ -62,6 +62,12 @@ public:
     std::string m_discordActivityName; // empty = use the discord application name
     std::string m_discordDefaultImage{ "logo" }; // asset key used in the menu or when map images are off
 
+    // first person legs (windows client only), see fplegs.cpp
+    bool m_fpLegsEnabled{ true };
+    bool m_fpLegsConvars{ true }; // register the cl_fp_legs_* console variables
+    // initial values for the cl_fp_legs_* convars, key is the name without the prefix
+    std::vector<std::pair<std::string, std::string>> m_fpLegsOverrides;
+
 private:
     // default to valve weights
     std::vector<RarityWeight> m_rarityWeights{

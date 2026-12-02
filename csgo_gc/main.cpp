@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "config.h"
 #include "discord_presence.h"
+#include "fplegs.h"
 #include "steam_hook.h"
 
 #if defined(_WIN32)
@@ -23,5 +24,6 @@ void InstallGC(bool dedicated)
     if (!dedicated)
     {
         DiscordPresenceStart();
+        FpLegsStart();
     }
 }

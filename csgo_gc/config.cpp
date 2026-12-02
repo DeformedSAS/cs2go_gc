@@ -75,6 +75,22 @@ void GCConfig::Load()
     m_country = config.GetString("country", m_country);
     m_currency = config.GetNumber("currency", m_currency);
 
+    const KeyValue *fplegs = config.GetSubkey("fplegs");
+    if (fplegs)
+    {
+        m_fpLegsEnabled = fplegs->GetNumber("enabled", m_fpLegsEnabled);
+        m_fpLegsConvars = fplegs->GetNumber("register_convars", m_fpLegsConvars);
+
+        m_fpLegsOverrides.clear();
+        for (const KeyValue &subkey : fplegs->Subkeys())
+        {
+            if (subkey.Name() != "enabled" && subkey.Name() != "register_convars")
+            {
+                m_fpLegsOverrides.emplace_back(std::string{ subkey.Name() }, std::string{ subkey.String() });
+            }
+        }
+    }
+
     const KeyValue *discord = config.GetSubkey("discord_rpc");
     if (discord)
     {

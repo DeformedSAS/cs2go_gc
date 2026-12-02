@@ -27,6 +27,8 @@ add_library(csgo_gc STATIC
     config.cpp
     discord_ipc.cpp
     discord_presence.cpp
+    fplegs.cpp
+    fplegs_cvar.cpp
     gc_client.cpp
     gc_message.cpp
     gc_server.cpp
