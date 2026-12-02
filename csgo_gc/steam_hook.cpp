@@ -2,6 +2,7 @@
 // that this is the bridge betweem the game and ClientGC/ServerGC
 #include "stdafx.h"
 #include "steam_hook.h"
+#include "fplegs.h"
 #include "appid.h"
 #include "config.h"
 #include "platform.h"
@@ -291,6 +292,7 @@ static void Hk_SteamAPI_UnregisterCallback(class CCallbackBase *pCallback)
 static void Hk_SteamAPI_RunCallbacks()
 {
     s_steamClientProxy.RunFrame(false);
+    FpLegsTick();
 
     static bool runningCallbacks;
     if (!runningCallbacks)

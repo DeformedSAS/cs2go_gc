@@ -19,18 +19,20 @@ namespace FpCvar
 // vstdlib.dll CreateInterface("VEngineCvar007") -> ICvar
 constexpr const char *kCvarInterface = "VEngineCvar007";
 
-// ICvar vtable slots, from the layout of the public sdk's ICvar after IAppSystem (0-8):
-// AllocateDLLIdentifier (9), RegisterConCommand (10), UnregisterConCommand (11), UnregisterConCommands (12),
-// GetCommandLineValue (13), FindCommandBase (14), FindVar (15).
+// ICvar vtable slots. Both were checked against the client.dll this was written for (12 Oct 2023):
+//  - RegisterConCommand (10): the client's CDefaultAccessor calls it as (pCommand, 0) -- TWO
+//    arguments, the callee pops 8 bytes, so calling it with one argument wrecks the stack.
+//    UnregisterConCommand (11) is what ~ConCommandBase calls.
+//  - FindVar (17): ConVarRef::Init calls it. (15 is FindCommandBase, MSVC puts the const
+//    overloads first: 14/15 FindCommandBase, 16/17 FindVar.)
 // FindVar is verified before anything is registered (a donor convar has to come back from it),
-// RegisterConCommand is verified afterwards (our convar has to be findable). If either of these
-// numbers is wrong for the game build, the registration is skipped and the log says which.
+// RegisterConCommand is verified afterwards (our convar has to be findable).
 constexpr int kSlotRegisterConCommand = 10;
-constexpr int kSlotFindVar = 15;
+constexpr int kSlotFindVar = 17;
 
-// ConVar field offsets
+// ConVar field offsets, from ConVar::Create in that client.dll (sizeof(ConVar) == 0x68)
 constexpr size_t kOffNext = 0x04;       // ConCommandBase::m_pNext
-constexpr size_t kOffRegistered = 0x08; // m_bRegistered
+constexpr size_t kOffRegistered = 0x08; // bit 0 = m_bRegistered, the other bits mirror m_nFlags (integrity check!)
 constexpr size_t kOffName = 0x0C;       // m_pszName
 constexpr size_t kOffHelp = 0x10;       // m_pszHelpString
 constexpr size_t kOffFlags = 0x14;      // m_nFlags
@@ -39,16 +41,18 @@ constexpr size_t kOffParent = 0x1C;     // m_pParent (points to itself)
 constexpr size_t kOffDefault = 0x20;    // m_pszDefaultValue
 constexpr size_t kOffString = 0x24;     // m_pszString
 constexpr size_t kOffStringLen = 0x28;  // m_StringLength (capacity of m_pszString)
-constexpr size_t kOffFloat = 0x2C;      // m_fValue
-constexpr size_t kOffInt = 0x30;        // m_nValue
-constexpr size_t kOffHasMin = 0x34;
-constexpr size_t kOffMin = 0x38;
-constexpr size_t kOffHasMax = 0x3C;
-constexpr size_t kOffMax = 0x40;
-constexpr size_t kOffCallbacks = 0x44;  // CUtlVector<FnChangeCallback_t>, 0x14 bytes
+constexpr size_t kOffFloat = 0x2C;      // m_fValue, stored XOR the object's address
+constexpr size_t kOffInt = 0x30;        // m_nValue, stored XOR the object's address
+constexpr size_t kOffBackup = 0x34;     // 16 byte copy of 0x24..0x33, GetFloat/GetInt compare against it
+constexpr size_t kBackupSize = 0x10;
+constexpr size_t kOffHasMin = 0x44;     // byte
+constexpr size_t kOffMin = 0x48;
+constexpr size_t kOffHasMax = 0x4C;     // byte
+constexpr size_t kOffMax = 0x50;
+constexpr size_t kOffCallbacks = 0x54;  // CUtlVector<FnChangeCallback_t>, 0x14 bytes (count at +0x0C)
 constexpr size_t kCallbacksSize = 0x14;
-constexpr size_t kCloneSize = 0x58;     // bytes copied from the donor
-constexpr size_t kAllocSize = 0x80;
+constexpr size_t kCloneSize = 0x68;     // sizeof(ConVar), copied from the donor
+constexpr size_t kAllocSize = 0x70;
 
 // capacity of every value string. the engine reallocates (and frees ours!) if a value is
 // ever longer than this, so it's well above the console's command length limit
@@ -65,7 +69,7 @@ constexpr const char *kClientCvar = "cl_righthand";
 // ---------------------------------------------------------------------------
 
 using FindVar_t = void *(__thiscall *)(void *, const char *);
-using RegisterConCommand_t = void(__thiscall *)(void *, void *);
+using RegisterConCommand_t = void(__thiscall *)(void *, void *, int); // (ConCommandBase *, int iDefaultValue)
 using CreateInterface_t = void *(*)(const char *, int *);
 
 static void *SafeCreateInterface(CreateInterface_t function, const char *name)
@@ -98,7 +102,7 @@ static bool SafeRegister(void *cvar, void *object)
     __try
     {
         void **vtable = *reinterpret_cast<void ***>(cvar);
-        reinterpret_cast<RegisterConCommand_t>(vtable[kSlotRegisterConCommand])(cvar, object);
+        reinterpret_cast<RegisterConCommand_t>(vtable[kSlotRegisterConCommand])(cvar, object, 0);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -176,9 +180,15 @@ static void *CreateClone(const void *donor, const Var &var)
     memcpy(object, donor, kCloneSize); // vtables included
 
     constexpr size_t capacity = kStringBuffer;
+    const uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object));
+
+    const double number = atof(var.defaultValue);
+    const float floatValue = static_cast<float>(number);
+    uint32_t floatBits;
+    memcpy(&floatBits, &floatValue, sizeof(floatBits));
 
     Put<void *>(object, kOffNext, nullptr);
-    Put<uint32_t>(object, kOffRegistered, 0);
+    Put<uint32_t>(object, kOffRegistered, 0); // not registered, flags mirror (0)
     Put<const char *>(object, kOffName, var.name);
     Put<const char *>(object, kOffHelp, var.help);
     Put<uint32_t>(object, kOffFlags, 0);
@@ -186,28 +196,42 @@ static void *CreateClone(const void *donor, const Var &var)
     Put<const char *>(object, kOffDefault, DupString(var.defaultValue, strlen(var.defaultValue) + 1));
     Put<char *>(object, kOffString, DupString(var.defaultValue, capacity));
     Put<int>(object, kOffStringLen, static_cast<int>(capacity));
-    Put<float>(object, kOffFloat, static_cast<float>(atof(var.defaultValue)));
-    Put<int>(object, kOffInt, atoi(var.defaultValue));
-    Put<uint32_t>(object, kOffHasMin, var.hasMin ? 1 : 0);
+
+    // the engine keeps both values XORed with the object's address and compares them against a
+    // backup copy of 0x24..0x33 whenever somebody calls GetFloat/GetInt
+    Put<uint32_t>(object, kOffFloat, floatBits ^ self);
+    Put<uint32_t>(object, kOffInt, static_cast<uint32_t>(static_cast<int>(number)) ^ self);
+    memcpy(object + kOffBackup, object + kOffString, kBackupSize);
+
+    // everything after the backup copy: min/max and an empty callback vector
+    memset(object + kOffHasMin, 0, kCloneSize - kOffHasMin);
+    Put<uint8_t>(object, kOffHasMin, var.hasMin ? 1 : 0);
     Put<float>(object, kOffMin, var.minValue);
-    Put<uint32_t>(object, kOffHasMax, var.hasMax ? 1 : 0);
+    Put<uint8_t>(object, kOffHasMax, var.hasMax ? 1 : 0);
     Put<float>(object, kOffMax, var.maxValue);
-    memset(object + kOffCallbacks, 0, kCallbacksSize); // no change callbacks
+    // kOffCallbacks .. +kCallbacksSize stays zero: no change callbacks
 
     return object;
 }
 
-bool Register(Var *const *vars, int count)
+Result Register(Var *const *vars, int count)
 {
-    // Single attempt, never waits. This must be called from the game's main thread once the
-    // game is up (see fplegs.cpp): polling or registering from another thread while the engine
-    // is still booting races with its own convar registration and takes the game down.
+    // Single attempt, never waits. Call it from the game's main thread (see fplegs.cpp).
+    // NotReady means "try again later".
     void *cvar = GetCvarInterface();
-    if (!cvar || !SafeFindVar(cvar, kClientCvar))
+    if (!cvar)
     {
-        Platform::Print("[fplegs] ICvar not available ({} not found)\n", kClientCvar);
-        return false;
+        return Result::NotReady;
     }
+
+    void *client = SafeFindVar(cvar, kClientCvar);
+    if (!client)
+    {
+        // the client dll hasn't registered its convars yet, try again later
+        return Result::NotReady;
+    }
+
+    Platform::Print("[fplegs] cvar: ICvar {}, {} = {}\n", cvar, kClientCvar, client);
 
     // the FindVar slot is what everything else hangs on, make sure it behaves
     void *donor = nullptr;
@@ -226,7 +250,7 @@ bool Register(Var *const *vars, int count)
     {
         Platform::Print("[fplegs] ICvar layout check failed (FindVar slot {}, no donor convar looked right), not registering\n",
             kSlotFindVar);
-        return false;
+        return Result::Failed;
     }
 
     int registered = 0;
@@ -248,10 +272,11 @@ bool Register(Var *const *vars, int count)
         }
 
         void *object = CreateClone(donor, var);
+        Platform::Print("[fplegs] cvar: registering {} (object {})\n", var.name, object);
         if (!SafeRegister(cvar, object))
         {
             Platform::Print("[fplegs] RegisterConCommand slot {} faulted, stopping\n", kSlotRegisterConCommand);
-            return false;
+            return Result::Failed;
         }
 
         // it has to be findable afterwards or the slot was wrong
@@ -259,14 +284,14 @@ bool Register(Var *const *vars, int count)
         {
             Platform::Print("[fplegs] '{}' did not show up after registering (RegisterConCommand slot {} wrong?), stopping\n",
                 var.name, kSlotRegisterConCommand);
-            return false;
+            return Result::Failed;
         }
 
         var.object = object;
         ++registered;
     }
 
-    return registered == count;
+    return registered == count ? Result::Ok : Result::Failed;
 }
 
 } // namespace FpCvar
@@ -278,7 +303,7 @@ namespace FpCvar
 
 const char *Var::String() const { return defaultValue; }
 float Var::Float() const { return static_cast<float>(atof(defaultValue)); }
-bool Register(Var *const *, int) { return false; }
+Result Register(Var *const *, int) { return Result::Failed; }
 
 } // namespace FpCvar
 

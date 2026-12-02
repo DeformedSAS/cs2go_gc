@@ -377,22 +377,45 @@ void SyncConfig(bool force = false) {
     }
 }
 
-// Console variable registration happens once, on the game's main thread, from the first
-// local-player draw (the game is fully booted by then). Doing it from the startup thread
-// raced with the engine's own convar registration and crashed the game before it booted.
-std::atomic<bool> g_convarsWanted{ false };
-std::atomic<bool> g_convarsTried{ false };
-void MaybeRegisterConvars() {
-    if (!g_convarsWanted.load() || g_convarsTried.load()) return;
-    if (!g_mainThread || GetCurrentThreadId() != g_mainThread) return;
-    if (g_convarsTried.exchange(true)) return;
+// Console variable registration. It has to run on the game's main thread and only once the
+// game has booted, so it is driven from FpLegsTick() (called every frame from the hooked
+// SteamAPI_RunCallbacks, which is also ticking while the main menu is up). Registering from
+// the startup thread raced with the engine's own convar registration.
+std::atomic<bool>  g_convarsWanted{ false };
+std::atomic<bool>  g_convarsDone{ false };
+std::atomic<bool>  g_hooksReady{ false };
+std::atomic<DWORD> g_hooksReadyAt{ 0 };
+std::atomic<DWORD> g_nextConvarTry{ 0 };
+std::atomic<int>   g_convarTries{ 0 };
+constexpr DWORD kConvarSettleMs = 3000;  // give the menu a moment after the hooks went in
+constexpr DWORD kConvarRetryMs  = 500;
+constexpr int   kConvarMaxTries = 240;   // ~2 minutes, then give up
+
+void TryRegisterConvars() {
+    if (g_convarsDone.load() || !g_convarsWanted.load() || !g_hooksReady.load()) return;
+
+    DWORD now = GetTickCount();
+    if (now - g_hooksReadyAt.load() < kConvarSettleMs) return;
+    if (static_cast<int>(now - g_nextConvarTry.load()) < 0) return;
 
     constexpr int kNumVars = static_cast<int>(sizeof(g_vars) / sizeof(g_vars[0]));
-    if (FpCvar::Register(g_vars, kNumVars)) {
+    switch (FpCvar::Register(g_vars, kNumVars)) {
+    case FpCvar::Result::Ok:
+        g_convarsDone = true;
         Log("[fplegs] registered %d console variables, see cl_fp_legs_enable and friends.\n", kNumVars);
         SyncConfig(true);
-    } else {
+        break;
+    case FpCvar::Result::NotReady:
+        g_nextConvarTry = now + kConvarRetryMs;
+        if (++g_convarTries >= kConvarMaxTries) {
+            g_convarsDone = true;
+            Log("[fplegs] the client's convars never showed up, running on the defaults from config.txt.\n");
+        }
+        break;
+    default:
+        g_convarsDone = true;
         Log("[fplegs] console variables unavailable, running on the defaults from config.txt.\n");
+        break;
     }
 }
 
@@ -418,7 +441,6 @@ bool __fastcall hk_ShouldDraw(void* rend, void* /*edx*/) {
     if (result) ++c_sdOrigTrue;
     if (!g_mainThread && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_client == kRva_Caller_UpdateVisibility)
         g_mainThread = GetCurrentThreadId();
-    MaybeRegisterConvars();
     uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
     NoteCaller(ret);
 
@@ -1125,19 +1147,25 @@ DWORD WINAPI InitThread(LPVOID) {
 
     Log("[fplegs] hooks installed. client.dll at %p.\n", reinterpret_cast<void*>(g_client));
 
-    // Console variables are registered later, on the main thread, from the first local-player
-    // draw (see MaybeRegisterConvars). Touching the engine's cvar system from this startup
-    // thread crashed the game during boot.
+    // Console variables are registered later, on the main thread, from FpLegsTick() once the
+    // main menu is up. Touching the engine's cvar system from this startup thread crashed the
+    // game during boot.
     if (!GetConfig().m_fpLegsConvars) {
         Log("[fplegs] console variables disabled in config.txt, running on its fplegs block.\n");
     } else {
         g_convarsWanted = true;
-        Log("[fplegs] console variables will be registered once you are in a game.\n");
+        g_hooksReadyAt = GetTickCount();
+        g_hooksReady = true;
+        Log("[fplegs] console variables will be registered when the main menu is up.\n");
     }
     DebugThread(nullptr); // this thread has nothing else to do
     return 0;
 }
 
+}
+
+void FpLegsTick() {
+    TryRegisterConvars();
 }
 
 void FpLegsStart() {
@@ -1148,5 +1176,6 @@ void FpLegsStart() {
 #else // not 32-bit msvc
 
 void FpLegsStart() {}
+void FpLegsTick() {}
 
 #endif

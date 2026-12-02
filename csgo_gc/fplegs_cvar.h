@@ -45,9 +45,16 @@ struct Var
     bool Bool() const { return Float() != 0.0f; }
 };
 
+enum class Result
+{
+    Ok,       // registered
+    NotReady, // the engine / client dll isn't far enough yet, call again later
+    Failed,   // something looked wrong, nothing (more) was registered
+};
+
 // Registers all of them in one non-blocking attempt. Call it from the game's main thread
-// after the game has finished booting (never from a startup thread: that races with the
-// engine registering its own convars). Returns false if anything looked wrong.
-bool Register(Var *const *vars, int count);
+// once the game has booted (never from a startup thread: that races with the engine
+// registering its own convars).
+Result Register(Var *const *vars, int count);
 
 } // namespace FpCvar
