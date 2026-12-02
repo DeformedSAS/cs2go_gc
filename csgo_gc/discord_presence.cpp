@@ -111,7 +111,9 @@ bool IsRoundBased(const std::string &mode)
     return mode == "competitive" || mode == "casual" || mode == "scrimcomp2v2" || mode == "scrimcomp5v5" || mode == "gungametrbomb";
 }
 
-   static const std::pair<const char *, const char *> names[] = {
+std::string MapName(const std::string &map)
+{
+    static const std::pair<const char *, const char *> names[] = {
         { "de_dust2", "Dust II" },
         { "de_dust", "Dust" },
         { "de_mirage", "Mirage" },
@@ -130,7 +132,6 @@ bool IsRoundBased(const std::string &mode)
         { "cs_italy", "Italy" },
         { "cs_agency", "Agency" },
         { "cs_militia", "Militia" },
-    
         { "cs_assault", "Assault" },
         { "de_mirage_scrimmagemap", "Mirage" },
         { "de_shorttrain", "Shorttrain" },
