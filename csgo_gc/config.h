@@ -68,6 +68,9 @@ public:
     // initial values for the cl_fp_legs_* convars, key is the name without the prefix
     std::vector<std::pair<std::string, std::string>> m_fpLegsOverrides;
 
+    // cs2 style health/ammo hud (windows client only), see cs2hud.cpp
+    bool m_cs2hudEnabled{ true };
+
 private:
     // default to valve weights
     std::vector<RarityWeight> m_rarityWeights{

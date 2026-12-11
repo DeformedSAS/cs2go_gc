@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "platform.h"
 #include "config.h"
+#include "cs2hud.h"
 #include "discord_presence.h"
 #include "fplegs.h"
 #include "steam_hook.h"
@@ -25,5 +26,6 @@ void InstallGC(bool dedicated)
     {
         DiscordPresenceStart();
         FpLegsStart();
+        Cs2HudStart();
     }
 }

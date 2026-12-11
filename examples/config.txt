@@ -16,7 +16,7 @@
 "player_level"	"39"
 "player_cur_xp"	"4999"
 
-"country"	"FI"
+"country"	"RS"
 "currency"	"2"
 
 // these are the same weights valve uses
@@ -69,33 +69,16 @@
 	"default_image"	"cs2go_logo"
 	"activity_name"	"Counter-Strike 2: Global Offensive"
 }
-
-// first person legs (windows client only, final legacy csgo client.dll only).
-// everything here can also be changed live from the console with the cl_fp_legs_* convars,
-// e.g. cl_fp_legs_enable 0, cl_fp_legs_hip_back 10, bind F8 "toggle cl_fp_legs_enable".
-// the values below are the initial values of those convars, the key is the convar name
-// without the cl_fp_legs_ prefix. keys that are left out use the built-in default.
+// this is for windows only. linux support is not currently planned for this. and the legs are client side, you don't see
+// others legs while spectating. will change that soon.
 "fplegs"
 {
 	"enabled"			"1"	// 0 = don't load fplegs at all
-	"register_convars"	"1"	// 0 = don't touch the engine's cvar system, use the values below only
+	"register_convars"	"1"	// 0 = don't touch the engine's cvar system
+}
 
-	"back"				"0"
-	"down"				"0"
-	"crouch_back"		"0"
-	"crouch_alpha"		"0.35"
-	"height_smoothing"	"0"
-	"hip_back"			"8"
-	"hip_up"			"4"
-	"hip_drop"			"1"
-	"pelvis_tilt"		"0"
-	"spine_tilt"		"50"
-	"body_follow"		"0"
-	"strict_shoulddraw"	"1"
-	"hide_roots"		"neck_0,arm_upper_L,arm_lower_L,arm_upper_R,arm_lower_R"
-	"collapse_to"		"spine_3"
-	"collapse_down"		"3"
-	"shadow_mode"		"2"
-	"shadow_hide_roots"	"neck_0"
-	"shadow_gun"		"1"
+// cs2's hudhealthammocenter panel. only for windows, currently linux is not supported. may change in the future.
+"cs2hud"
+{
+	"enabled"	"1"	// 0 = leave the hud alone. not recommended. if you set this to 0 it will shit itself.
 }
