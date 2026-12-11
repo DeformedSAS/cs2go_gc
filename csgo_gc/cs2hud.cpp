@@ -598,6 +598,12 @@ void Drive(char *base)
         return;
     }
 
+    // MakeSymbol needs it
+    if (!*(void **)At(kVaUiEngine))
+    {
+        return;
+    }
+
     if (base != s_lastBase)
     {
         OnNewPanel(base, panel);
@@ -707,6 +713,22 @@ bool FindClient()
     return s_client != nullptr;
 }
 
+// only static data in here, the ui engine global doesn't exist yet this early in startup
+bool BuildMatches()
+{
+    __try
+    {
+        return *(DWORD *)(At(kVaHudVtable2) + 0x28) == (DWORD)At(kVaUpdateThunk)
+            && !memcmp(At(kVaUpdateThunk), kThunkBytes, sizeof(kThunkBytes))
+            && At(kVaSetDialogVar)[0] == 0x55
+            && At(kVaGetHudPlayer)[0] == 0x55;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 DWORD WINAPI InitThread(LPVOID)
 {
     if (!FindClient())
@@ -716,6 +738,14 @@ DWORD WINAPI InitThread(LPVOID)
     }
 
     Platform::Print("[cs2hud] client module at {}\n", (void *)s_client);
+
+    // we can find the module while the loader is still busy with it (relocations and such),
+    // so give the checks a few seconds to pass before calling it an unknown build
+    bool known = false;
+    for (int i = 0; i < 100 && !(known = BuildMatches()); i++)
+    {
+        Sleep(100);
+    }
 
     BYTE *text, *rdata;
     DWORD textSize, rdataSize;
@@ -738,21 +768,13 @@ DWORD WINAPI InitThread(LPVOID)
         Platform::Print("[cs2hud] {} -> {}: {} reference(s)\n", alias.from, alias.to, patched);
     }
 
-    // make sure this is the build the addresses are from before hooking anything
-    BYTE *slot = At(kVaHudVtable2) + 0x28;
-
-    bool known = *(DWORD *)slot == (DWORD)At(kVaUpdateThunk)
-        && !memcmp(At(kVaUpdateThunk), kThunkBytes, sizeof(kThunkBytes))
-        && At(kVaSetDialogVar)[0] == 0x55
-        && At(kVaGetHudPlayer)[0] == 0x55
-        && *(void **)At(kVaUiEngine) != nullptr;
-
     if (!known)
     {
         Platform::Print("[cs2hud] unknown client build, not hooking (the layout redirect above stays)\n");
         return 0;
     }
 
+    BYTE *slot = At(kVaHudVtable2) + 0x28;
     s_origUpdate = (Update_t)At(kVaUpdateThunk);
 
     DWORD old;
