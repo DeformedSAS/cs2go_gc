@@ -42,6 +42,7 @@ add_library(csgo_gc STATIC
     item.cpp
     item_schema.cpp
     keyvalue.cpp
+    loadouts.cpp
     main.cpp
     message.cpp
     networking_client.cpp

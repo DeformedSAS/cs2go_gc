@@ -1,0 +1,53 @@
+syntax = "proto2";
+
+import "cstrike15_gcmessages.proto";
+
+option cc_generic_services = false;
+option optimize_for = LITE_RUNTIME;
+
+// ---------------------------------------------------------------------------------------------
+// sent by the server gc to every client gc that has a csgo_gc session (a net message, not a real
+// gc message). it lists the equipped items of every player on the server, taken from the so
+// caches the clients sent when they connected. the client only ever sees its own inventory
+// otherwise, so this is what lets it show other players' agents, gloves and weapon skins.
+// ---------------------------------------------------------------------------------------------
+message CMsgCs2goPlayerLoadouts {
+    message Player {
+        optional uint64 steamid = 1;
+
+        // CEconItemPreviewDataBlock. questid is not a quest id here: it is a bit mask of the teams
+        // the item is equipped for, 1 << class (0 = any team, 2 = t, 3 = ct)
+        repeated CEconItemPreviewDataBlock items = 2;
+    }
+
+    repeated Player players = 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// same wire layout as the game's own CCSUsrMsg_EndOfMatchAllPlayersData (field numbers taken
+// from the descriptor in client.dll), so it can be parsed straight into the client's copy of the
+// message. the game server sends the real one at the end of a match, this is the early version
+// the versus intro reads. only xuid and items are filled in, scene stays 0 so a real message
+// can be told apart.
+// ---------------------------------------------------------------------------------------------
+message CCSUsrMsg_EndOfMatchAllPlayersData {
+    message Accolade {
+        optional int32 eaccolade = 1;
+        optional float value = 2;
+        optional int32 position = 3;
+    }
+
+    message PlayerData {
+        optional int32 entindex = 1;
+        optional uint64 xuid = 2;
+        optional string name = 3;
+        optional int32 teamnumber = 4;
+        optional Accolade nomination = 5;
+        repeated CEconItemPreviewDataBlock items = 6;
+        optional int32 playercolor = 7;
+        optional bool isbot = 8;
+    }
+
+    repeated PlayerData allplayerdata = 1;
+    optional int32 scene = 2;
+}

@@ -4,9 +4,11 @@
 #include "gc_const_csgo.h"
 #include "gc_message.h"
 #include "graffiti.h"
+#include "loadouts.h"
 #include "networking_shared.h"
 
 #include "base_gcmessages.pb.h"
+#include "cs2go_messages.pb.h"
 #include "cstrike15_gcmessages.pb.h"
 #include "econ_gcmessages.pb.h"
 #include "gcsdk_gcmessages.pb.h"
@@ -118,6 +120,11 @@ void ServerGC::ClientDisconnected(uint64_t steamId)
     if (m_clients.erase(steamId))
     {
         PostToHost(HostEvent::CloseChannel, steamId, {});
+
+        if (m_loadouts.erase(steamId))
+        {
+            BroadcastLoadouts();
+        }
     }
     else
     {
@@ -378,6 +385,13 @@ void ServerGC::HandleNetMessage(uint64_t steamId, std::vector<uint8_t> &&buffer)
         SendServerWelcome();
     }
 
+    if (validate.TypeUnmasked() == k_ESOMsg_CacheSubscribed)
+    {
+        // the client's equipped items get shared with everyone else on the server, so the versus
+        // intro and friends can show them. has to happen before the buffers are handed over below
+        CaptureLoadout(steamId, sanitized.has_value() ? sanitized->CopyBuffer() : buffer);
+    }
+
     if (sanitized.has_value())
     {
         // pass the sanitized message
@@ -394,6 +408,55 @@ void ServerGC::HandleNetMessage(uint64_t steamId, std::vector<uint8_t> &&buffer)
     {
         Platform::Print("ServerGC: received socache from {}\n", steamId);
         it->second.hasSOCache = true;
+    }
+}
+
+void ServerGC::CaptureLoadout(uint64_t steamId, const std::vector<uint8_t> &buffer)
+{
+    GCMessageRead read{ 0, buffer.data(), static_cast<uint32_t>(buffer.size()) };
+    CMsgSOCacheSubscribed cache;
+    if (!read.IsValid() || !read.IsProtobuf() || !read.ReadProtobuf(cache))
+    {
+        Platform::Print("ServerGC: couldn't read the socache from {} for the loadout list\n", steamId);
+        return;
+    }
+
+    CMsgCs2goPlayerLoadouts::Player player;
+    BuildEquippedItemPreviews(cache, steamId, player);
+
+    Platform::Print("ServerGC: {} has {} equipped item(s)\n", steamId, player.items_size());
+
+    m_loadouts[steamId] = player.SerializeAsString();
+    BroadcastLoadouts();
+}
+
+void ServerGC::BroadcastLoadouts()
+{
+    CMsgCs2goPlayerLoadouts loadouts;
+    for (const auto &[steamId, serialized] : m_loadouts)
+    {
+        // only the people who are still connected
+        if (m_clients.contains(steamId))
+        {
+            loadouts.add_players()->ParseFromString(serialized);
+        }
+    }
+
+    std::string payload = loadouts.SerializeAsString();
+
+    for (const auto &[steamId, state] : m_clients)
+    {
+        (void)state;
+        // only clients that sent us a socache have csgo_gc (the others never answered our connect message)
+        if (!m_loadouts.contains(steamId))
+        {
+            continue;
+        }
+
+        GCMessageWrite write{ k_EMsgNetworkLoadouts };
+        write.WriteUint32(static_cast<uint32_t>(payload.size()));
+        write.WriteData(payload.data(), static_cast<uint32_t>(payload.size()));
+        SendMessageToClient(steamId, std::move(write).TakeBuffer());
     }
 }
 

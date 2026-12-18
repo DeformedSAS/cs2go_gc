@@ -14,6 +14,10 @@ enum ENetworkMsg : uint32_t
     // sent by the server to client when they connect, data is the auth ticket
     k_EMsgNetworkConnect = (1u << 31) - 1,
 
+    // sent by the server to every client when someone's loadout changes, data is a u32 size followed
+    // by a CMsgCs2goPlayerLoadouts (the equipped items of everyone on the server)
+    k_EMsgNetworkLoadouts = (1u << 31) - 2,
+
     k_EMsgNetworkLast = k_EMsgNetworkConnect
 };
 

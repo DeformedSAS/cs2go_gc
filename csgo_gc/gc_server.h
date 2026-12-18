@@ -35,6 +35,9 @@ private:
     void HandleSessionRequest(uint64_t steamId);
     void UpdateConnections();
 
+    void CaptureLoadout(uint64_t steamId, const std::vector<uint8_t> &buffer);
+    void BroadcastLoadouts();
+
     void SendConnectMessage(uint64_t steamId, GCClientState &state);
     void SendMessageToClient(uint64_t steamId, std::vector<uint8_t> &&buffer);
     void SendServerWelcome();
@@ -42,4 +45,7 @@ private:
 
     bool m_sentWelcome{};
     std::unordered_map<uint64_t, GCClientState> m_clients;
+
+    // serialized CMsgCs2goPlayerLoadouts::Player for every client that sent us their so cache
+    std::unordered_map<uint64_t, std::string> m_loadouts;
 };

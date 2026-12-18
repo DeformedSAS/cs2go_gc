@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "gc_client.h"
 #include "config.h"
+#include "cs2hud.h"
 #include "gc_message.h"
 #include "graffiti.h"
 #include "inventory_messages.h"
@@ -9,6 +10,7 @@
 #include "random.h"
 
 #include "base_gcmessages.pb.h"
+#include "cs2go_messages.pb.h"
 #include "cstrike15_gcmessages.pb.h"
 #include "econ_gcmessages.pb.h"
 #include "gcsdk_gcmessages.pb.h"
@@ -219,6 +221,12 @@ void ClientGC::HandleNetMessage(uint64_t steamId, const void *data, uint32_t siz
         return;
     }
 
+    if (!messageRead.IsProtobuf() && messageRead.TypeUnmasked() == k_EMsgNetworkLoadouts)
+    {
+        HandleLoadouts(messageRead);
+        return;
+    }
+
     if (messageRead.IsProtobuf())
     {
         switch (messageRead.TypeUnmasked())
@@ -231,6 +239,34 @@ void ClientGC::HandleNetMessage(uint64_t steamId, const void *data, uint32_t siz
 
     Platform::Print("ClientGC::HandleNetMessage: unhandled protobuf message {}\n",
         MessageName(messageRead.TypeUnmasked()));
+}
+
+// the server shares everyone's equipped items. the game only ever gets that kind of data in the
+// end of match message, so build one of those and let the hud code put it where the game keeps it
+void ClientGC::HandleLoadouts(GCMessageRead &message)
+{
+    uint32_t size = message.ReadUint32();
+    const void *data = message.ReadData(size);
+
+    CMsgCs2goPlayerLoadouts loadouts;
+    if (!message.IsValid() || (size && !loadouts.ParseFromArray(data, size)))
+    {
+        Platform::Print("ClientGC: ignored loadouts message (malformed)\n");
+        return;
+    }
+
+    CCSUsrMsg_EndOfMatchAllPlayersData allPlayers;
+    for (const CMsgCs2goPlayerLoadouts_Player &player : loadouts.players())
+    {
+        CCSUsrMsg_EndOfMatchAllPlayersData_PlayerData *entry = allPlayers.add_allplayerdata();
+        entry->set_xuid(player.steamid());
+        *entry->mutable_items() = player.items();
+    }
+
+    std::string serialized = allPlayers.SerializeAsString();
+    Platform::Print("ClientGC: got loadouts for {} player(s), {} bytes\n", loadouts.players_size(), serialized.size());
+
+    Cs2HudSetAllPlayersData(serialized.data(), static_cast<uint32_t>(serialized.size()));
 }
 
 void ClientGC::SetAuthTicket(uint32_t handle, std::vector<uint8_t> &&buffer)
@@ -259,6 +295,9 @@ void ClientGC::ClearAuthTicket(uint32_t handle)
         {
             Platform::Print("ClientGC: clearing gs identity\n");
             m_serverSteamId = 0;
+
+            // the other players' loadouts were the old server's
+            Cs2HudSetAllPlayersData(nullptr, 0);
 
             // kind of cringe to store this in inventory...
             m_inventory.ResetGameServerCache();

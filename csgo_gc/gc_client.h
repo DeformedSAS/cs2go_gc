@@ -31,6 +31,7 @@ private:
     void SetAuthTicket(uint32_t handle, std::vector<uint8_t> &&buffer);
     void ClearAuthTicket(uint32_t handle);
     void HandleConnect(uint64_t steamId, GCMessageRead &message);
+    void HandleLoadouts(GCMessageRead &message);
     void HandleSOCacheRequest();
     void InventoryUpdate();
 

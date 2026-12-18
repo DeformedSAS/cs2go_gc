@@ -6,6 +6,8 @@
 
 #include "config.h"
 
+#include <mutex>
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -31,6 +33,14 @@ constexpr uint32_t kVaGetHudPlayer = 0x103e6340; // local or observed C_CSPlayer
 constexpr uint32_t kVaUiEngine = 0x1534d810; // global, panorama ui engine
 constexpr uint32_t kVaGameEvents = 0x15334790; // global, IGameEventManager2 *
 constexpr uint32_t kVaEngineClient = 0x1533478c; // global, IVEngineClient *
+
+// the last CCSUsrMsg_EndOfMatchAllPlayersData the client got. the game server sends it when a match ends, and
+// GetAllPlayersMatchDataJSO (the versus intro's data source) turns this very object into js
+constexpr uint32_t kVaAllPlayersMsg = 0x10dfdad0; // static object, vtable at +0
+constexpr uint32_t kVaAllPlayersVtable = 0x10b7e598;
+constexpr uint32_t kVaParseFromArray = 0x10a60fd0; // cdecl (data, size, message), clears the message first
+constexpr int kOffAllPlayersCount = 0xc; // allplayerdata, the repeated field's size
+constexpr int kOffAllPlayersScene = 0x18; // scene, 0 unless a game server sent it
 
 // C_CSPlayer
 constexpr int kOffHealth = 0x100;
@@ -64,9 +74,11 @@ using SetHasClass_t = void(__thiscall *)(void *panel, uint32_t symbol, bool on);
 using SetDialogVar_t = void(__thiscall *)(void *panel, const char *name, const char *value);
 using GetHudPlayer_t = void *(__cdecl *)();
 using Update_t = void(__thiscall *)(void *self);
+using ParseFromArray_t = bool(__cdecl *)(const void *data, int size, void *message);
 
 BYTE *s_client;
 Update_t s_origUpdate;
+bool s_allPlayersWorks; // the addresses above checked out
 int s_faults;
 bool s_enabled = true;
 
@@ -563,6 +575,90 @@ void DriveKills(void *base, void *panel, int kills, int headshots, int playerInd
     }
 }
 
+//  everyone's equipped items, for the versus intro
+//
+// the client only knows its own inventory, a game server only sends everyone's items once the match is over. the
+// server gc shares them early instead (see ServerGC::BroadcastLoadouts), and here they go into the client's copy
+// of the end of match message. the real one overwrites this when it arrives, and it is left alone if it is there
+// already: the real message has a scene, ours leaves it at 0
+
+std::mutex s_allPlayersMutex;
+std::vector<uint8_t> s_allPlayersPending;
+bool s_allPlayersHavePending;
+
+std::vector<uint8_t> s_allPlayers; // what's currently supposed to be in the game's copy
+bool s_allPlayersDirty;
+
+bool ParseAllPlayers(void *message, const void *data, int size)
+{
+    __try
+    {
+        return ((ParseFromArray_t)At(kVaParseFromArray))(data, size, message);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+void InjectAllPlayers()
+{
+    {
+        std::lock_guard lock{ s_allPlayersMutex };
+        if (s_allPlayersHavePending)
+        {
+            s_allPlayers = std::move(s_allPlayersPending);
+            s_allPlayersHavePending = false;
+            s_allPlayersDirty = true;
+        }
+    }
+
+    char *message = (char *)At(kVaAllPlayersMsg);
+    int count = *(int *)(message + kOffAllPlayersCount);
+    int scene = *(int *)(message + kOffAllPlayersScene);
+
+    if (scene != 0)
+    {
+        // a game server sent the real thing
+        s_allPlayersDirty = false;
+        return;
+    }
+
+    if (s_allPlayers.empty())
+    {
+        if (s_allPlayersDirty)
+        {
+            // taken back: clear what we put there
+            s_allPlayersDirty = false;
+            if (count > 0)
+            {
+                ParseAllPlayers(message, "", 0);
+                Platform::Print("[cs2hud] cleared the players' loadouts\n");
+            }
+        }
+
+        return;
+    }
+
+    // the game clears it on its own, when a level starts. put it back
+    if (!s_allPlayersDirty && count > 0)
+    {
+        return;
+    }
+
+    s_allPlayersDirty = false;
+
+    bool ok = ParseAllPlayers(message, s_allPlayers.data(), (int)s_allPlayers.size());
+    Platform::Print("[cs2hud] put {} bytes of loadouts into the client: {} ({} players)\n",
+        s_allPlayers.size(), ok ? "ok" : "failed", *(int *)(message + kOffAllPlayersCount));
+
+    if (!ok)
+    {
+        // don't retry every frame
+        s_allPlayers.clear();
+    }
+}
+
 //  per frame
 
 void *s_lastBase;
@@ -687,6 +783,20 @@ void __fastcall Hk_Update(void *self, void *)
     {
         Fault("update hook");
     }
+
+    // its own guard, so a problem here can't take the hud down with it
+    if (s_allPlayersWorks)
+    {
+        __try
+        {
+            InjectAllPlayers();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            s_allPlayersWorks = false;
+            Platform::Print("[cs2hud] exception putting the loadouts in, turning that off\n");
+        }
+    }
 }
 
 // ---- install ----
@@ -711,6 +821,20 @@ bool FindClient()
     }
 
     return s_client != nullptr;
+}
+
+// the end of match message: static object, so its vtable is already there. the parse function starts with a frame
+bool AllPlayersMatches()
+{
+    __try
+    {
+        return *(DWORD *)At(kVaAllPlayersMsg) == (DWORD)At(kVaAllPlayersVtable)
+            && At(kVaParseFromArray)[0] == 0x55;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
 }
 
 // only static data in here, the ui engine global doesn't exist yet this early in startup
@@ -774,6 +898,12 @@ DWORD WINAPI InitThread(LPVOID)
         return 0;
     }
 
+    s_allPlayersWorks = AllPlayersMatches();
+    if (!s_allPlayersWorks)
+    {
+        Platform::Print("[cs2hud] end of match message not found, the versus intro won't get other players' loadouts\n");
+    }
+
     BYTE *slot = At(kVaHudVtable2) + 0x28;
     s_origUpdate = (Update_t)At(kVaUpdateThunk);
 
@@ -786,6 +916,13 @@ DWORD WINAPI InitThread(LPVOID)
     return 0;
 }
 
+}
+
+void Cs2HudSetAllPlayersData(const void *data, uint32_t size)
+{
+    std::lock_guard lock{ s_allPlayersMutex };
+    s_allPlayersPending.assign((const uint8_t *)data, (const uint8_t *)data + (data ? size : 0));
+    s_allPlayersHavePending = true;
 }
 
 void Cs2HudStart()
@@ -804,6 +941,10 @@ void Cs2HudStart()
 #else // not 32-bit msvc
 
 void Cs2HudStart()
+{
+}
+
+void Cs2HudSetAllPlayersData(const void *, uint32_t)
 {
 }
 
