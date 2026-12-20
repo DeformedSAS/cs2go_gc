@@ -23,6 +23,7 @@
 
 #include "config.h"
 #include "fplegs_cvar.h"
+#include "fplegs_netvar.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -131,6 +132,7 @@ struct Config {
     std::vector<std::string> hideRoots{ "spine_0" };
     std::string collapseTo   = "pelvis"; // hidden bones are squashed onto this bone
     float       collapseDown = 3.0f;     // ...and this many units below it
+    bool        spectate     = true;     // also give the player you spectate in first person (in-eye) legs
 } g_cfg;
 
 std::atomic<bool>  g_enabled{ true };
@@ -204,19 +206,60 @@ char* LocalPlayer() {
 
 inline char* EntFromRend(void* rend) { return static_cast<char*>(rend) - 4; }
 
+constexpr uint32_t kMaxEntityIndex = 4096; // NUM_ENT_ENTRIES in the client entity list
+
 char* EntFromHandle(uint32_t h) {
-    if (h == 0xFFFFFFFFu) return nullptr;
+    if (h == 0xFFFFFFFFu || (h & 0xFFFF) >= kMaxEntityIndex) return nullptr;
     char* e = reinterpret_cast<char*>(g_client + kRva_EntityTable) + (h & 0xFFFF) * 16;
     if (*reinterpret_cast<uint32_t*>(e + 4) != (h >> 16)) return nullptr;
     return *reinterpret_cast<char**>(e);
 }
 
-// Is this weapon world model held by the local player?
+// ---------------------------------------------------------------------------
+// The player whose body gets legs: you, or the player you are spectating in first
+// person (in-eye). Everything below that used to ask "is this the local player?" asks
+// "is this the player in view?" instead.
+//
+// m_iObserverMode / m_hObserverTarget live on the local player. Their offsets aren't
+// hardcoded: they're looked up in the client's RecvTables (see ResolveSpectateOffsets) and
+// stay 0 (= spectating unsupported, legs only for yourself) if that didn't work out.
+// ---------------------------------------------------------------------------
+constexpr int kObserverModeInEye = 4; // OBS_MODE_IN_EYE
+std::atomic<uint32_t> g_offObserverMode{ 0 };
+std::atomic<uint32_t> g_offObserverTarget{ 0 };
+
+// The player in view when spectating in-eye, or null. Only meaningful once the offsets resolved.
+char* InEyeTarget(char* lp) {
+    uint32_t offMode = g_offObserverMode.load(), offTarget = g_offObserverTarget.load();
+    if (!lp || !offMode || !offTarget) return nullptr;
+    if (*reinterpret_cast<int*>(lp + offMode) != kObserverModeInEye) return nullptr;
+    char* target = EntFromHandle(*reinterpret_cast<uint32_t*>(lp + offTarget));
+    return target != lp ? target : nullptr;
+}
+
+char* ViewPlayer() {
+    static char* s_prev = nullptr;
+    char* lp = LocalPlayer();
+    char* vp = lp;
+    if (lp && g_cfg.spectate) {
+        if (char* target = InEyeTarget(lp)) vp = target;
+    }
+    if (vp != s_prev) {
+        // Switched to someone else (or back to ourselves): the "legs are active" state belonged to
+        // the previous player and nothing may refresh it until that player's visibility is updated.
+        s_prev = vp;
+        g_fpActive = false;
+    }
+    return vp;
+}
+inline bool IsSpectatedView(char* ent) { return ent != LocalPlayer(); }
+
+// Is this weapon world model held by the player in view?
 bool WorldModelIsLocal(char* wm) {
     char* weapon = EntFromHandle(*reinterpret_cast<uint32_t*>(wm + kOff_WM_WeaponHandle));
     if (!weapon) return false;
     char* owner = EntFromHandle(*reinterpret_cast<uint32_t*>(weapon + kOff_Weapon_OwnerHandle));
-    return owner && owner == LocalPlayer();
+    return owner && owner == ViewPlayer();
 }
 // True if this world model belongs to the gun the local player is holding right now
 // (not one of the other weapons in the inventory, which the game keeps hidden).
@@ -226,7 +269,7 @@ constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
 constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
 constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
 bool WorldModelIsActiveLocal(char* wm) {
-    char* lp = LocalPlayer();
+    char* lp = ViewPlayer();
     if (!lp) return false;
     char* weapon = EntFromHandle(*reinterpret_cast<uint32_t*>(wm + kOff_WM_WeaponHandle));
     return weapon && weapon == EntFromHandle(*reinterpret_cast<uint32_t*>(lp + kOff_ActiveWeaponHandle));
@@ -267,6 +310,7 @@ Var cv_collapseDown { "cl_fp_legs_collapse_down",     "3",    "...and this many 
 Var cv_shadowMode   { "cl_fp_legs_shadow_mode",       "2",    "Your own shadow in first person: 0 none, 1 legs only, 2 full body + gun, 3 full body + gun minus shadow_hide_roots", 0, 3 };
 Var cv_shadowHide   { "cl_fp_legs_shadow_hide_roots", "neck_0", "Bones left out of the shadow with shadow_mode 3" };
 Var cv_shadowGun    { "cl_fp_legs_shadow_gun",        "1",    "EXPERIMENTAL: draw your gun in the shadow (shadow_mode 2 and 3)", 0, 1 };
+Var cv_spectate     { "cl_fp_legs_spectate",          "1",    "1 = also show the legs of the player you are spectating in first person (in-eye view)", 0, 1 };
 Var cv_debug3p      { "cl_fp_legs_debug_3p",         "0",    "Diagnostic: also apply the bone edits in third person", 0, 1 };
 Var cv_debug        { "cl_fp_legs_debug",             "0",    "Diagnostic: print hook statistics to the console once per second", 0, 1 };
 Var cv_diagBones    { "cl_fp_legs_diag_bones",        "1",    "Diagnostic: 0 = skip all bone edits (shows the full body)", 0, 1 };
@@ -276,7 +320,7 @@ Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = d
 Var* const g_vars[] = {
     &cv_enable, &cv_back, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
-    &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_debug3p, &cv_debug, &cv_diagBones,
+    &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
 };
 
@@ -358,6 +402,7 @@ void SyncConfig(bool force = false) {
     g_cfg.collapseDown = cv_collapseDown.Float();
     g_cfg.shadowMode   = cv_shadowMode.Int();
     g_cfg.shadowGun    = cv_shadowGun.Bool();
+    g_cfg.spectate     = cv_spectate.Bool();
     g_cfg.debug3p      = cv_debug3p.Bool();
     g_bonesOn          = cv_diagBones.Bool();
     g_diagNoCollapse   = cv_diagNoCollapse.Bool();
@@ -420,6 +465,94 @@ void TryRegisterConvars() {
 }
 
 // ---------------------------------------------------------------------------
+// Spectating support: find m_iObserverMode / m_hObserverTarget in the client's RecvTables
+// ---------------------------------------------------------------------------
+// Memory reads that survive a bad pointer (no C++ objects in the __try functions).
+uint32_t SafeU32(uint32_t addr) {
+    __try { return *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(addr)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+bool SafeCStr(uint32_t addr, char* buf, size_t cap) {
+    __try {
+        const char* p = reinterpret_cast<const char*>(static_cast<uintptr_t>(addr));
+        size_t i = 0;
+        for (; i + 1 < cap && p[i]; ++i) buf[i] = p[i];
+        buf[i] = 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { buf[0] = 0; return false; }
+}
+uint32_t SafeGetAllClasses(void* vclient) {
+    __try {
+        auto vt = *reinterpret_cast<uintptr_t**>(vclient);
+        return reinterpret_cast<uint32_t(__thiscall*)(void*)>(vt[8])(vclient); // IBaseClientDLL::GetAllClasses
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+struct SafeReader {
+    uint32_t U32(uint32_t addr) const { return addr ? SafeU32(addr) : 0; }
+    std::string Str(uint32_t addr) const {
+        char buf[96];
+        if (!addr || !SafeCStr(addr, buf, sizeof(buf))) return std::string();
+        return buf;
+    }
+};
+
+std::atomic<bool>  g_spectateResolved{ false }; // finished (successfully or not), stop trying
+std::atomic<int>   g_spectateTries{ 0 };
+std::atomic<DWORD> g_nextSpectateTry{ 0 };
+
+void TryResolveSpectateOffsets() {
+    if (g_spectateResolved.load() || !g_hooksReady.load()) return;
+    DWORD now = GetTickCount();
+    if (now - g_hooksReadyAt.load() < kConvarSettleMs) return;
+    if (static_cast<int>(now - g_nextSpectateTry.load()) < 0) return;
+    g_nextSpectateTry = now + kConvarRetryMs;
+
+    auto giveUp = [](const char* why) {
+        g_spectateResolved = true;
+        Log("[fplegs] spectating support unavailable (%s), legs are only shown for yourself.\n", why);
+    };
+
+    using CreateInterface_t = void*(*)(const char*, int*);
+    auto createInterface = reinterpret_cast<CreateInterface_t>(GetProcAddress(reinterpret_cast<HMODULE>(g_client), "CreateInterface"));
+    void* vclient = createInterface ? createInterface("VClient018", nullptr) : nullptr;
+    if (!vclient) { giveUp("client interface not found"); return; }
+
+    SafeReader rd;
+    uint32_t table = FpNetvar::FindClassTable(rd, SafeGetAllClasses(vclient), "CCSPlayer");
+    if (!table) {
+        // class list not up yet, try again in a moment
+        if (++g_spectateTries >= 20) giveUp("CCSPlayer class not found");
+        return;
+    }
+
+    uint32_t lifeState = 0, activeWeapon = 0, obsMode = 0, obsTarget = 0;
+    bool ok = FpNetvar::FindProp(rd, table, "m_lifeState", 0, 0, lifeState) &&
+              FpNetvar::FindProp(rd, table, "m_hActiveWeapon", 0, 0, activeWeapon) &&
+              FpNetvar::FindProp(rd, table, "m_iObserverMode", 0, 0, obsMode) &&
+              FpNetvar::FindProp(rd, table, "m_hObserverTarget", 0, 0, obsTarget);
+    if (!ok) { giveUp("netvars not found"); return; }
+
+    // The offsets this build already uses must come out of the same lookup, otherwise the
+    // table layout isn't what we assumed and the observer offsets can't be trusted.
+    if (lifeState != kOff_LifeState || activeWeapon != kOff_ActiveWeaponHandle) {
+        Log("[fplegs] netvar self-check failed: m_lifeState=0x%X (expected 0x%X), m_hActiveWeapon=0x%X (expected 0x%X)\n",
+            lifeState, static_cast<uint32_t>(kOff_LifeState), activeWeapon, static_cast<uint32_t>(kOff_ActiveWeaponHandle));
+        giveUp("netvar self-check failed");
+        return;
+    }
+    if (obsMode < 0x100 || obsMode > 0x8000 || obsTarget < 0x100 || obsTarget > 0x8000 || obsMode == obsTarget) {
+        Log("[fplegs] implausible observer offsets: mode=0x%X target=0x%X\n", obsMode, obsTarget);
+        giveUp("implausible observer offsets");
+        return;
+    }
+
+    g_offObserverMode = obsMode;
+    g_offObserverTarget = obsTarget;
+    g_spectateResolved = true;
+    Log("[fplegs] spectating support ready (m_iObserverMode=0x%X, m_hObserverTarget=0x%X, verified against known netvars).\n", obsMode, obsTarget);
+}
+
+// ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
 // Return address (RVA) of the weapon code that asks "is my owner drawn?" to pick the
@@ -434,9 +567,9 @@ bool __fastcall hk_ShouldDraw(void* rend, void* /*edx*/) {
     bool result = o_ShouldDraw(rend);
     ++c_sdAll;
 
+    SyncConfig(); // rate limited; done for every caller so cl_fp_legs_spectate is noticed while someone else is in view
     char* ent = EntFromRend(rend);
-    if (ent != LocalPlayer()) return result;
-    SyncConfig();
+    if (ent != ViewPlayer()) return result;
     ++c_sdLocal;
     if (result) ++c_sdOrigTrue;
     if (!g_mainThread && reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_client == kRva_Caller_UpdateVisibility)
@@ -729,7 +862,7 @@ float g_drawYaw = 0.0f;
 bool __fastcall hk_SetupBones(void* rend, void* /*edx*/, Mat34* out, int maxBones, int mask, float time) {
     bool ok = o_SetupBones(rend, out, maxBones, mask, time);
     char* ent = EntFromRend(rend);
-    if (ent != LocalPlayer()) return ok;
+    if (ent != ViewPlayer()) return ok;
     if (time > g_lastBoneTime.load()) g_lastBoneTime = time;
     if (!ok || !t_drawPlan || !out) return ok;
     ++c_sbLocal;
@@ -748,7 +881,7 @@ std::atomic<uint32_t> d_mainFlags{0}, d_shadowFlags{0};
 
 int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t* instance) {
     char* ent = EntFromRend(rend);
-    if (ent != LocalPlayer()) return o_DrawModel(rend, flags, instance);
+    if (ent != ViewPlayer()) return o_DrawModel(rend, flags, instance);
     ++c_dmLocal;
     SyncConfig();
     if (!g_mainThread) g_mainThread = GetCurrentThreadId(); // view rendering runs on the main thread
@@ -804,7 +937,8 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
         g_drawZFix = 0.0f;
         const float* org = o_GetRenderOrigin(rend);
         int anchor = g_plan.anchor < n ? g_plan.anchor : 0;
-        if (org && g_cfg.heightSmooth > 0.0f) {
+        // (not for a spectated player: their m_vecViewOffset isn't necessarily networked to us)
+        if (org && g_cfg.heightSmooth > 0.0f && !IsSpectatedView(ent)) {
             static LARGE_INTEGER freq{}, lastT{};
             static float smoothGap = 0.0f;
             static bool  haveGap = false;
@@ -826,6 +960,8 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
 
         // Crouch fade, like CS2: the further down you are, the more see-through the legs.
         float duck = *reinterpret_cast<float*>(ent + kOff_DuckAmount);
+        // Other players' duck amount may not be sent to us; FL_DUCKING (m_fFlags) always is.
+        if (IsSpectatedView(ent) && (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 2) != 0) duck = 1.0f;
         if (duck < 0.0f) duck = 0.0f; if (duck > 1.0f) duck = 1.0f;
         g_drawDuck = duck;
         // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
@@ -953,7 +1089,7 @@ std::atomic<long> c_wearLocal{0}, c_wearSkipped{0};
 int __fastcall hk_Wear_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t* instance) {
     if (g_fpActive) {
         char* ent = EntFromRend(rend);
-        char* lp  = LocalPlayer();
+        char* lp  = ViewPlayer();
         if (lp && (EntFromHandle(*reinterpret_cast<uint32_t*>(ent + kOff_Wear_OwnerHandle)) == lp ||
                    EntFromHandle(*reinterpret_cast<uint32_t*>(ent + kOff_Wear_OtherHandle)) == lp)) {
             ++c_wearLocal;
@@ -1150,12 +1286,13 @@ DWORD WINAPI InitThread(LPVOID) {
     // Console variables are registered later, on the main thread, from FpLegsTick() once the
     // main menu is up. Touching the engine's cvar system from this startup thread crashed the
     // game during boot.
+    // (also what the spectating offset lookup waits for, so it runs even with convars off)
+    g_hooksReadyAt = GetTickCount();
+    g_hooksReady = true;
     if (!GetConfig().m_fpLegsConvars) {
         Log("[fplegs] console variables disabled in config.txt, running on its fplegs block.\n");
     } else {
         g_convarsWanted = true;
-        g_hooksReadyAt = GetTickCount();
-        g_hooksReady = true;
         Log("[fplegs] console variables will be registered when the main menu is up.\n");
     }
     DebugThread(nullptr); // this thread has nothing else to do
@@ -1166,6 +1303,7 @@ DWORD WINAPI InitThread(LPVOID) {
 
 void FpLegsTick() {
     TryRegisterConvars();
+    TryResolveSpectateOffsets();
 }
 
 void FpLegsStart() {

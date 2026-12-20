@@ -69,12 +69,15 @@
 	"default_image"	"cs2go_logo"
 	"activity_name"	"Counter-Strike 2: Global Offensive"
 }
-// this is for windows only. linux support is not currently planned for this. and the legs are client side, you don't see
-// others legs while spectating. will change that soon.
+// this is for windows only. linux support is not currently planned for this. the legs are client side.
+// they also show up on the player you spectate in first person (in-eye), turn that off with
+// "spectate" "0" here or cl_fp_legs_spectate 0 in the console. every cl_fp_legs_* convar can
+// be given a default here (name without the prefix), e.g. "hip_back" "10"
 "fplegs"
 {
 	"enabled"			"1"	// 0 = don't load fplegs at all
 	"register_convars"	"1"	// 0 = don't touch the engine's cvar system
+	"spectate"			"1"	// 0 = only show legs for yourself, not for the player you spectate
 }
 
 // cs2's hudhealthammocenter panel. only for windows, currently linux is not supported. may change in the future.

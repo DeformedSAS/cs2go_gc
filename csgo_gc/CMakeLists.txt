@@ -104,11 +104,6 @@ if (APPLE)
     target_link_libraries(csgo_gc PRIVATE "-framework Foundation")
 endif()
 
-# libwebsockets kludge
-if(WIN32)
-    target_link_libraries(csgo_gc PRIVATE synchronization)
-endif()
-
 # discord rpc / gsi listener use plain winsock
 if(WIN32)
     target_link_libraries(csgo_gc PRIVATE ws2_32)
