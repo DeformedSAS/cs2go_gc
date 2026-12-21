@@ -584,6 +584,23 @@ InventoryChangeMessages Inventory::EquipItem(uint64_t itemId, uint32_t classId, 
     return FinishChanges(modify);
 }
 
+// the gun the game shows in a weapon slot that has nothing saved (class 2 is T, 3 is CT)
+static uint32_t StockDefIndex(uint32_t classId, uint32_t slotId)
+{
+    // slots 2 to 25, 0 where there's no stock gun
+    static constexpr uint32_t terrorist[] = { 4, 2, 36, 30, 1, 0, 17, 33, 24, 19, 26, 0,
+        13, 7, 40, 39, 9, 11, 35, 25, 29, 14, 28, 0 };
+    static constexpr uint32_t counterTerrorist[] = { 32, 2, 36, 3, 1, 0, 34, 33, 24, 19, 26, 0,
+        10, 16, 40, 8, 9, 38, 35, 25, 27, 14, 28, 0 };
+
+    if (slotId < 2 || slotId > 25 || (classId != 2 && classId != 3))
+    {
+        return 0;
+    }
+
+    return classId == 2 ? terrorist[slotId - 2] : counterTerrorist[slotId - 2];
+}
+
 bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t classId, uint32_t slotId)
 {
     if (slotId == SlotUneqip)
@@ -603,11 +620,86 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
     }
 
     uint32_t defIndex, paintKitIndex;
-    if (IsDefaultItemId(itemId, defIndex, paintKitIndex))
-    {
-        // if an item is equipped in this slot, unequip it first
-        UnequipItem(modify, classId, slotId);
+    const bool isDefault = IsDefaultItemId(itemId, defIndex, paintKitIndex);
 
+    Item *item = nullptr;
+    if (!isDefault)
+    {
+        item = FindItem(itemId);
+        if (!item)
+        {
+            Platform::Print("EquipItem: no such item {}!!!!\n", itemId);
+            return false; // didn't modify anything
+        }
+
+        defIndex = static_cast<uint32_t>(item->DefIndex());
+    }
+
+    // what is saved in a slot right now
+    auto itemIn = [this, classId](uint32_t slot) -> Item *
+    {
+        for (auto &pair : m_items)
+        {
+            for (const ItemEquip &equip : pair.second.GetDesc().equips)
+            {
+                if (equip.Class() == classId && equip.Slot() == slot)
+                {
+                    return &pair.second;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // def index of whatever the game shows in a slot, saved or stock
+    auto defIn = [&](uint32_t slot) -> uint32_t
+    {
+        if (Item *other = itemIn(slot))
+        {
+            return static_cast<uint32_t>(other->DefIndex());
+        }
+
+        for (const DefaultEquip &equip : m_defaultEquips)
+        {
+            if (equip.classId == classId && equip.slotId == slot)
+            {
+                return equip.defIndex;
+            }
+        }
+
+        return StockDefIndex(classId, slot);
+    };
+
+    // weapons swap: find the slot this gun is leaving, and what it's replacing
+    uint32_t oldSlot = 0;
+    Item *displacedItem = nullptr;
+    uint32_t displacedDef = 0;
+
+    if (slotId >= 2 && slotId <= 25 && defIn(slotId) != defIndex)
+    {
+        for (uint32_t slot = 2; slot <= 25; slot++)
+        {
+            // prefer the slot of this exact item over another copy of the same gun
+            if (slot != slotId && defIn(slot) == defIndex && (!oldSlot || (item && itemIn(slot) == item)))
+            {
+                oldSlot = slot;
+            }
+        }
+
+        displacedItem = itemIn(slotId);
+        displacedDef = defIn(slotId);
+    }
+
+    // if an item is equipped in this slot, unequip it first
+    UnequipItem(modify, classId, slotId);
+
+    if (oldSlot)
+    {
+        UnequipItem(modify, classId, oldSlot);
+    }
+
+    if (isDefault)
+    {
         // a class can only have this weapon in one slot, so drop it from any other
         std::erase_if(m_defaultEquips, [&](const DefaultEquip &equip)
         {
@@ -624,27 +716,33 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
 
         DefaultEquip &defaultEquip = m_defaultEquips.emplace_back(defIndex, classId, slotId);
         modify.MarkDefaultEquipChanged(defaultEquip);
-
-        return true;
     }
-
-    Item *item = FindItem(itemId);
-    if (!item)
+    else
     {
-        Platform::Print("EquipItem: no such item {}!!!!\n", itemId);
-        return false; // didn't modify anything
+        // an item can only be in one slot per class, so leave the old one
+        modify.RemoveItemClassEquips(*item, classId);
+
+        Platform::Print("EquipItem {} class {} slot {}\n", itemId, classId,
+            slotId);
+
+        modify.AddItemEquip(*item, classId, slotId);
     }
 
-    // if an item is equipped in this slot, unequip it first
-    UnequipItem(modify, classId, slotId);
+    // put what was replaced where the new gun came from
+    if (oldSlot && displacedDef && displacedDef != defIndex)
+    {
+        Platform::Print("EquipItem swap: def {} class {} slot {}\n", displacedDef, classId, oldSlot);
 
-    // an item can only be in one slot per class, so leave the old one
-    modify.RemoveItemClassEquips(*item, classId);
-
-    Platform::Print("EquipItem {} class {} slot {}\n", itemId, classId,
-        slotId);
-
-    modify.AddItemEquip(*item, classId, slotId);
+        if (displacedItem)
+        {
+            modify.AddItemEquip(*displacedItem, classId, oldSlot);
+        }
+        else
+        {
+            DefaultEquip &defaultEquip = m_defaultEquips.emplace_back(displacedDef, classId, oldSlot);
+            modify.MarkDefaultEquipChanged(defaultEquip);
+        }
+    }
 
     return true;
 }
