@@ -28,14 +28,13 @@ public:
 
     bool HasChanges() const
     {
-        return !m_itemChanges.empty() || !m_defaultEquipChanges.empty() || !m_defaultEquipRemovals.empty();
+        return !m_itemChanges.empty() || !m_defaultEquipChanges.empty();
     }
 
     // manual bookkeeping
     void MarkItemCreated(uint32_t lowId);
     void MarkItemDestroyed(uint32_t lowId);
     void MarkDefaultEquipChanged(const DefaultEquip &defaultEquip);
-    void MarkDefaultEquipRemoved(const DefaultEquip &defaultEquip);
 
     // full update from the editor, except for equips as those need manual handling
     void UpdateFromDesc(Item &item, ItemDesc &&desc);
@@ -52,7 +51,6 @@ public:
 
     void AddItemEquip(Item &item, uint32_t classId, uint32_t slotId);
     void RemoveItemEquips(Item &item);
-    void RemoveItemClassEquips(Item &item, uint32_t classId);
     void RemoveItemEquip(Item &item, uint32_t classId, uint32_t slotId);
 
     // schizo debug
@@ -60,7 +58,6 @@ public:
 
     std::unordered_map<uint32_t, ItemChangeType> m_itemChanges;
     std::vector<DefaultEquip> m_defaultEquipChanges;
-    std::vector<DefaultEquip> m_defaultEquipRemovals;
 
 private:
     void MarkUpdatedInternal(uint32_t lowId);
