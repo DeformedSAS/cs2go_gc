@@ -270,6 +270,14 @@ void Inventory::BuildSOCacheMessages(
         }
     }
 
+    // destroy messages are sent before create messages, so replacing a slot works
+    for (const DefaultEquip &defaultEquip : modify.m_defaultEquipRemovals)
+    {
+        CSOEconDefaultEquippedDefinitionInstanceClient proto;
+        DefaultEquipToProto(proto, defaultEquip, AccountId());
+        ToSingleObject(messages.destroyed.emplace_back(), SOTypeDefaultEquippedDefinitionInstanceClient, proto);
+    }
+
     for (const DefaultEquip &defaultEquip : modify.m_defaultEquipChanges)
     {
         CSOEconDefaultEquippedDefinitionInstanceClient proto;
@@ -416,7 +424,10 @@ void Inventory::ReadFromFile()
 
         for (const KeyValue &defaultEquipKey : defaultEquipsKey->Subkeys())
         {
-            uint32_t defIndex = FromString<uint32_t>(defaultEquipKey.Name());
+            // older files have the def index as the block name
+            uint32_t defIndex = defaultEquipKey.GetSubkey("def_index")
+                ? defaultEquipKey.GetNumber<uint32_t>("def_index")
+                : FromString<uint32_t>(defaultEquipKey.Name());
             uint32_t classId = defaultEquipKey.GetNumber<uint32_t>("class_id");
             uint32_t slotId = defaultEquipKey.GetNumber<uint32_t>("slot_id");
             m_defaultEquips.emplace_back(defIndex, classId, slotId);
@@ -460,7 +471,8 @@ void Inventory::WriteToFile() const
 
         for (const DefaultEquip &defaultEquip : m_defaultEquips)
         {
-            write.BeginBlock(std::to_string(defaultEquip.defIndex));
+            write.BeginBlock(std::to_string(defaultEquip.classId) + "_" + std::to_string(defaultEquip.slotId));
+            write.AddNumber("def_index", defaultEquip.defIndex);
             write.AddNumber("class_id", defaultEquip.classId);
             write.AddNumber("slot_id", defaultEquip.slotId);
             write.EndBlock();
@@ -596,6 +608,18 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
         // if an item is equipped in this slot, unequip it first
         UnequipItem(modify, classId, slotId);
 
+        // a class can only have this weapon in one slot, so drop it from any other
+        std::erase_if(m_defaultEquips, [&](const DefaultEquip &equip)
+        {
+            if (equip.classId != classId || equip.defIndex != defIndex)
+            {
+                return false;
+            }
+
+            modify.MarkDefaultEquipRemoved(equip);
+            return true;
+        });
+
         Platform::Print("EquipItem def {} class {} slot {}\n", defIndex, classId, slotId);
 
         DefaultEquip &defaultEquip = m_defaultEquips.emplace_back(defIndex, classId, slotId);
@@ -613,6 +637,9 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
 
     // if an item is equipped in this slot, unequip it first
     UnequipItem(modify, classId, slotId);
+
+    // an item can only be in one slot per class, so leave the old one
+    modify.RemoveItemClassEquips(*item, classId);
 
     Platform::Print("EquipItem {} class {} slot {}\n", itemId, classId,
         slotId);
@@ -1282,10 +1309,16 @@ void Inventory::UnequipItem(InventoryModify &modify, uint32_t classId, uint32_t 
         modify.RemoveItemEquip(pair.second, classId, slotId);
     }
 
-    // check default equips, just delete the references locally
-    auto predicate = [classId, slotId](const DefaultEquip &equip)
+    // check default equips, the game needs to be told about these too
+    auto predicate = [&modify, classId, slotId](const DefaultEquip &equip)
     {
-        return equip.classId == classId && equip.slotId == slotId;
+        if (equip.classId != classId || equip.slotId != slotId)
+        {
+            return false;
+        }
+
+        modify.MarkDefaultEquipRemoved(equip);
+        return true;
     };
 
     std::erase_if(m_defaultEquips, predicate);

@@ -53,6 +53,11 @@ void InventoryModify::MarkDefaultEquipChanged(const DefaultEquip &defaultEquip)
     m_defaultEquipChanges.push_back(defaultEquip);
 }
 
+void InventoryModify::MarkDefaultEquipRemoved(const DefaultEquip &defaultEquip)
+{
+    m_defaultEquipRemovals.push_back(defaultEquip);
+}
+
 void InventoryModify::UpdateFromDesc(Item &item, ItemDesc &&desc)
 {
     // FIXME: decide what to do with the equips, currently we don't apply then
@@ -182,6 +187,19 @@ void InventoryModify::RemoveItemEquip(Item &item, uint32_t classId, uint32_t slo
     auto predicate = [classId, slotId](const ItemEquip &equip)
     {
         return equip.Class() == classId && equip.Slot() == slotId;
+    };
+
+    if (std::erase_if(item.m_desc.equips, predicate) > 0)
+    {
+        MarkUpdatedInternal(item.m_lowId);
+    }
+}
+
+void InventoryModify::RemoveItemClassEquips(Item &item, uint32_t classId)
+{
+    auto predicate = [classId](const ItemEquip &equip)
+    {
+        return equip.Class() == classId;
     };
 
     if (std::erase_if(item.m_desc.equips, predicate) > 0)

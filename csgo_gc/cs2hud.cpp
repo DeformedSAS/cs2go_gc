@@ -87,17 +87,23 @@ BYTE *At(uint32_t va)
     return s_client + (va - kPrefBase);
 }
 
+// the hud stays quiet: its debug messages are thrown away here
+template<typename... Args>
+void Cs2HudPrint(const Args &...)
+{
+}
+
 void Fault(const char *where)
 {
     if (++s_faults == 1)
     {
-        Platform::Print("[cs2hud] exception in {}\n", where);
+        Cs2HudPrint("[cs2hud] exception in {}\n", where);
     }
 
     if (s_faults >= kMaxFaults)
     {
         s_enabled = false;
-        Platform::Print("[cs2hud] too many exceptions, turning off\n");
+        Cs2HudPrint("[cs2hud] too many exceptions, turning off\n");
     }
 }
 
@@ -386,7 +392,7 @@ void OnGameEvent(void *ev)
     int pip = PipForWeapon(info.weapon, info.headshot);
     PushEvent(info.attacker, info.victim, pip);
 
-    Platform::Print("[cs2hud] kill {} -> {} with {} (headshot {}), card '{}'\n",
+    Cs2HudPrint("[cs2hud] kill {} -> {} with {} (headshot {}), card '{}'\n",
         info.attacker, info.victim, info.weapon, info.headshot, kPipNames[pip]);
 }
 
@@ -425,7 +431,7 @@ void EnsureListener()
 
     void **vtable = *(void ***)mgr;
     s_listenerAdded = ((AddListener_t)vtable[3])(mgr, &s_listener, "player_death", false);
-    Platform::Print("[cs2hud] AddListener(player_death) -> {}\n", s_listenerAdded);
+    Cs2HudPrint("[cs2hud] AddListener(player_death) -> {}\n", s_listenerAdded);
 }
 
 int EntityIndex(void *ent)
@@ -633,7 +639,7 @@ void InjectAllPlayers()
             if (count > 0)
             {
                 ParseAllPlayers(message, "", 0);
-                Platform::Print("[cs2hud] cleared the players' loadouts\n");
+                Cs2HudPrint("[cs2hud] cleared the players' loadouts\n");
             }
         }
 
@@ -649,7 +655,7 @@ void InjectAllPlayers()
     s_allPlayersDirty = false;
 
     bool ok = ParseAllPlayers(message, s_allPlayers.data(), (int)s_allPlayers.size());
-    Platform::Print("[cs2hud] put {} bytes of loadouts into the client: {} ({} players)\n",
+    Cs2HudPrint("[cs2hud] put {} bytes of loadouts into the client: {} ({} players)\n",
         s_allPlayers.size(), ok ? "ok" : "failed", *(int *)(message + kOffAllPlayersCount));
 
     if (!ok)
@@ -683,7 +689,7 @@ void OnNewPanel(char *base, void *panel)
     s_prevHealth = 0;
     s_damageCount = 0;
 
-    Platform::Print("[cs2hud] panel {}, inner panel {}\n", (void *)base, panel);
+    Cs2HudPrint("[cs2hud] panel {}, inner panel {}\n", (void *)base, panel);
 }
 
 void Drive(char *base)
@@ -772,7 +778,7 @@ void __fastcall Hk_Update(void *self, void *)
     if (first)
     {
         first = false;
-        Platform::Print("[cs2hud] update hook is running\n");
+        Cs2HudPrint("[cs2hud] update hook is running\n");
     }
 
     __try
@@ -794,7 +800,7 @@ void __fastcall Hk_Update(void *self, void *)
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
             s_allPlayersWorks = false;
-            Platform::Print("[cs2hud] exception putting the loadouts in, turning that off\n");
+            Cs2HudPrint("[cs2hud] exception putting the loadouts in, turning that off\n");
         }
     }
 }
@@ -857,11 +863,11 @@ DWORD WINAPI InitThread(LPVOID)
 {
     if (!FindClient())
     {
-        Platform::Print("[cs2hud] client module not found, or is incompatible, make sure you are using 1.38.8.1 so this works properly.\n");
+        Cs2HudPrint("[cs2hud] client module not found, or is incompatible, make sure you are using 1.38.8.1 so this works properly.\n");
         return 0;
     }
 
-    Platform::Print("[cs2hud] client module at {}\n", (void *)s_client);
+    Cs2HudPrint("[cs2hud] client module at {}\n", (void *)s_client);
 
     // we can find the module while the loader is still busy with it (relocations and such),
     // so give the checks a few seconds to pass before calling it an unknown build
@@ -875,7 +881,7 @@ DWORD WINAPI InitThread(LPVOID)
     DWORD textSize, rdataSize;
     if (!FindSection(".text", text, textSize) || !FindSection(".rdata", rdata, rdataSize))
     {
-        Platform::Print("[cs2hud] couldn't find .text/.rdata\n");
+        Cs2HudPrint("[cs2hud] couldn't find .text/.rdata\n");
         return 0;
     }
 
@@ -884,24 +890,24 @@ DWORD WINAPI InitThread(LPVOID)
         BYTE *original = FindString(rdata, rdataSize, alias.from);
         if (!original)
         {
-            Platform::Print("[cs2hud] string not found: {}\n", alias.from);
+            Cs2HudPrint("[cs2hud] string not found: {}\n", alias.from);
             continue;
         }
 
         int patched = RedirectImmediates(text, textSize, (DWORD)original, (DWORD)alias.to);
-        Platform::Print("[cs2hud] {} -> {}: {} reference(s)\n", alias.from, alias.to, patched);
+        Cs2HudPrint("[cs2hud] {} -> {}: {} reference(s)\n", alias.from, alias.to, patched);
     }
 
     if (!known)
     {
-        Platform::Print("[cs2hud] unknown client build, not hooking (the layout redirect above stays)\n");
+        Cs2HudPrint("[cs2hud] unknown client build, not hooking (the layout redirect above stays)\n");
         return 0;
     }
 
     s_allPlayersWorks = AllPlayersMatches();
     if (!s_allPlayersWorks)
     {
-        Platform::Print("[cs2hud] end of match message not found, the versus intro won't get other players' loadouts\n");
+        Cs2HudPrint("[cs2hud] end of match message not found, the versus intro won't get other players' loadouts\n");
     }
 
     BYTE *slot = At(kVaHudVtable2) + 0x28;
@@ -912,7 +918,7 @@ DWORD WINAPI InitThread(LPVOID)
     *(DWORD *)slot = (DWORD)&Hk_Update;
     VirtualProtect(slot, 4, old, &old);
 
-    Platform::Print("[cs2hud] hooked update (vtable slot at {})\n", (void *)slot);
+    Cs2HudPrint("[cs2hud] hooked update (vtable slot at {})\n", (void *)slot);
     return 0;
 }
 
