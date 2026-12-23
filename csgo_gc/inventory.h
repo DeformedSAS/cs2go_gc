@@ -95,6 +95,7 @@ private:
     void WriteToFile() const;
 
     bool EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t classId, uint32_t slotId);
+    void UnequipDefIndex(InventoryModify &modify, uint32_t defIndex, uint32_t classId);
     bool UnequipItem(InventoryModify &modify, uint64_t itemId);
     void UnequipItem(InventoryModify &modify, uint32_t classId, uint32_t slotId);
 

@@ -28,7 +28,7 @@ public:
 
     bool HasChanges() const
     {
-        return !m_itemChanges.empty() || !m_defaultEquipChanges.empty();
+        return !m_itemChanges.empty() || !m_defaultEquipChanges.empty() || !m_defaultEquipRemovals.empty();
     }
 
     // manual bookkeeping
@@ -52,12 +52,14 @@ public:
     void AddItemEquip(Item &item, uint32_t classId, uint32_t slotId);
     void RemoveItemEquips(Item &item);
     void RemoveItemEquip(Item &item, uint32_t classId, uint32_t slotId);
+    void RemoveItemClassEquips(Item &item, uint32_t classId);
 
     // schizo debug
     bool m_finished{ false };
 
     std::unordered_map<uint32_t, ItemChangeType> m_itemChanges;
     std::vector<DefaultEquip> m_defaultEquipChanges;
+    std::vector<DefaultEquip> m_defaultEquipRemovals;
 
 private:
     void MarkUpdatedInternal(uint32_t lowId);

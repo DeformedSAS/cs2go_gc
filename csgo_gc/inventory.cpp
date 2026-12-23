@@ -270,6 +270,23 @@ void Inventory::BuildSOCacheMessages(
         }
     }
 
+    // tell the game about removed default equips, unless the slot got a new one
+    for (const DefaultEquip &removed : modify.m_defaultEquipRemovals)
+    {
+        bool replaced = false;
+        for (const DefaultEquip &added : modify.m_defaultEquipChanges)
+        {
+            replaced |= added.classId == removed.classId && added.slotId == removed.slotId;
+        }
+
+        if (!replaced)
+        {
+            CSOEconDefaultEquippedDefinitionInstanceClient proto;
+            DefaultEquipToProto(proto, removed, AccountId());
+            ToSingleObject(messages.destroyed.emplace_back(), SOTypeDefaultEquippedDefinitionInstanceClient, proto);
+        }
+    }
+
     for (const DefaultEquip &defaultEquip : modify.m_defaultEquipChanges)
     {
         CSOEconDefaultEquippedDefinitionInstanceClient proto;
@@ -593,6 +610,9 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
     uint32_t defIndex, paintKitIndex;
     if (IsDefaultItemId(itemId, defIndex, paintKitIndex))
     {
+        // one slot per weapon type and class
+        UnequipDefIndex(modify, defIndex, classId);
+
         // if an item is equipped in this slot, unequip it first
         UnequipItem(modify, classId, slotId);
 
@@ -610,6 +630,9 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
         Platform::Print("EquipItem: no such item {}!!!!\n", itemId);
         return false; // didn't modify anything
     }
+
+    // one slot per weapon type and class
+    UnequipDefIndex(modify, static_cast<uint32_t>(item->DefIndex()), classId);
 
     // if an item is equipped in this slot, unequip it first
     UnequipItem(modify, classId, slotId);
@@ -1287,6 +1310,40 @@ void Inventory::UnequipItem(InventoryModify &modify, uint32_t classId, uint32_t 
     {
         return equip.classId == classId && equip.slotId == slotId;
     };
+
+    for (const DefaultEquip &equip : m_defaultEquips)
+    {
+        if (predicate(equip))
+        {
+            modify.m_defaultEquipRemovals.push_back(equip);
+        }
+    }
+
+    std::erase_if(m_defaultEquips, predicate);
+}
+
+void Inventory::UnequipDefIndex(InventoryModify &modify, uint32_t defIndex, uint32_t classId)
+{
+    for (auto &pair : m_items)
+    {
+        if (static_cast<uint32_t>(pair.second.DefIndex()) == defIndex)
+        {
+            modify.RemoveItemClassEquips(pair.second, classId);
+        }
+    }
+
+    auto predicate = [defIndex, classId](const DefaultEquip &equip)
+    {
+        return equip.defIndex == defIndex && equip.classId == classId;
+    };
+
+    for (const DefaultEquip &equip : m_defaultEquips)
+    {
+        if (predicate(equip))
+        {
+            modify.m_defaultEquipRemovals.push_back(equip);
+        }
+    }
 
     std::erase_if(m_defaultEquips, predicate);
 }

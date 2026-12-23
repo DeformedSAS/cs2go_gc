@@ -190,6 +190,19 @@ void InventoryModify::RemoveItemEquip(Item &item, uint32_t classId, uint32_t slo
     }
 }
 
+void InventoryModify::RemoveItemClassEquips(Item &item, uint32_t classId)
+{
+    auto predicate = [classId](const ItemEquip &equip)
+    {
+        return equip.Class() == classId;
+    };
+
+    if (std::erase_if(item.m_desc.equips, predicate) > 0)
+    {
+        MarkUpdatedInternal(item.m_lowId);
+    }
+}
+
 void InventoryModify::MarkUpdatedInternal(uint32_t lowId)
 {
     auto existing = m_itemChanges.find(lowId);
