@@ -114,26 +114,27 @@ struct Mat34 { float m[3][4]; };
 struct Config {
     bool        enabled   = true;
     bool        cs2Anims  = true;    // play CS2's lower-body animations instead of CS:GO's
-    float       back      = 4.0f;   // units to push the body back along body yaw
+    float       back      = 0.0f;   // units to push the body back along body yaw
+    float       side      = 3.0f;   // units to move the legs to the right (negative = left)
     float       down      = 0.0f;   // units to lower the body (negative raises)
     bool        debug3p   = false;  // also apply bone edits in third person (diagnostic)
     float       crouchAlpha = 0.35f; // leg opacity when fully crouched (1 = no fade)
     float       heightSmooth = 0.15f; // seconds; removes body bob vs camera (0 = off)
-    float       crouchBack   = 8.0f;  // extra units pushed back when fully crouched
-    float       hipBack      = 8.0f;  // units the hips move back while the feet stay planted (leg IK)
+    float       crouchBack   = 5.0f;  // extra units pushed back when fully crouched
+    float       hipBack      = 0.0f;  // units the hips move back while the feet stay planted (leg IK)
     bool        strict       = true;  // only the visibility update hears "yes, draw the local player"
-    float       hipUp        = 2.0f;  // units the hips are raised (with HipBack)
+    float       hipUp        = 6.0f;  // units the hips are raised (with HipBack)
     bool        hipDrop      = false; // also lower the hips so straight legs still reach the feet
     float       bodyFollow   = 1.0f;  // 0..1: how much the legs-view body snaps to where you look
-    float       spineTilt    = 40.0f; // degrees the visible torso (spine_0 and up) is bent back
-    float       pelvisTilt   = 30.0f; // degrees the pelvis is tipped back so the cut-off waist faces away
+    float       spineTilt    = 0.0f; // degrees the visible torso (spine_0 and up) is bent back
+    float       pelvisTilt   = 0.0f; // degrees the pelvis is tipped back so the cut-off waist faces away
     int         shadowMode   = 3;     // 0 none, 1 legs-only, 2 full body, 3 full body minus ShadowHideRoots
     bool        shadowGun    = false;  // draw your gun in the shadow (modes 2 and 3)
     bool        shadowFollow = false;  // move the shadow body back by Back/CrouchBack too
     std::vector<std::string> shadowHideRoots{ "neck_0" };
     std::vector<std::string> hideRoots{ "spine_0" };
     std::string collapseTo   = "pelvis"; // hidden bones are squashed onto this bone
-    float       collapseDown = 3.0f;     // ...and this many units below it
+    float       collapseDown = -6.0f;     // ...and this many units below it
     bool        spectate     = true;     // also give the player you spectate in first person (in-eye) legs
 } g_cfg;
 
@@ -296,20 +297,21 @@ using FpCvar::Var;
 Var cv_enable       { "cl_fp_legs_enable",            "1",    "1 = show your legs in first person, 0 = off (bind a key with: toggle cl_fp_legs_enable)", 0, 1 };
 Var cv_cs2Anims     { "cl_fp_legs_cs2_anims",         "1",    "1 = legs play CS2's walk/run/crouch/jump/land animations, 0 = CS:GO's own", 0, 1 };
 Var cv_back         { "cl_fp_legs_back",              "0",    "Units to push the body back so the camera isn't inside the torso (try 0-8)" };
+Var cv_side         { "cl_fp_legs_side",              "3",    "Units to move the legs to the right (negative = left)" };
 Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower the body (negative raises it)" };
-Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "0",    "Extra units the legs are pushed back when fully crouched" };
+Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "5",    "Extra units the legs are pushed back when fully crouched" };
 Var cv_crouchAlpha  { "cl_fp_legs_crouch_alpha",      "0.35", "Leg opacity when fully crouched (may have no effect: player models are compiled opaque)", 0, 1 };
 Var cv_heightSmooth { "cl_fp_legs_height_smoothing",  "0",    "Smooths body bob vs the camera when crouching/landing, in seconds (0 = off)", 0, 1 };
-Var cv_hipBack      { "cl_fp_legs_hip_back",          "8",    "Move the hips back this many units while the feet stay planted (0 = off, try 6-14)" };
-Var cv_hipUp        { "cl_fp_legs_hip_up",            "4",    "Raise the hips by this many units together with hip_back (try 0-6)" };
+Var cv_hipBack      { "cl_fp_legs_hip_back",          "0",    "Move the hips back this many units while the feet stay planted (0 = off, try 6-14)" };
+Var cv_hipUp        { "cl_fp_legs_hip_up",            "6",    "Raise the hips by this many units together with hip_back (try 0-6)" };
 Var cv_hipDrop      { "cl_fp_legs_hip_drop",          "1",    "1 = also lower the hips so straight legs still reach the feet (bends the knees more)", 0, 1 };
 Var cv_pelvisTilt   { "cl_fp_legs_pelvis_tilt",       "0",    "Tip the pelvis back by this many degrees (0 = off, try 20-60)" };
-Var cv_spineTilt    { "cl_fp_legs_spine_tilt",        "50",   "Bend the visible torso back by this many degrees (0 = off, try 20-70)" };
-Var cv_bodyFollow   { "cl_fp_legs_body_follow",       "0",    "0..1: how quickly the body turns to where you look (1 = instantly like CS2, 0 = CS:GO behaviour)", 0, 1 };
+Var cv_spineTilt    { "cl_fp_legs_spine_tilt",        "0",   "Bend the visible torso back by this many degrees (0 = off, try 20-70)" };
+Var cv_bodyFollow   { "cl_fp_legs_body_follow",       "1",    "0..1: how quickly the body turns to where you look (1 = instantly like CS2, 0 = CS:GO behaviour)", 0, 1 };
 Var cv_strict       { "cl_fp_legs_strict_shoulddraw", "1",    "1 = only the visibility update is told to draw you (keeps muzzle flash in first person). Set 0 if the legs vanish", 0, 1 };
-Var cv_hideRoots    { "cl_fp_legs_hide_roots",        "neck_0,arm_upper_L,arm_lower_L,arm_upper_R,arm_lower_R", "Comma separated bones to hide, with everything attached below them (spine_0 leaves only hips and legs)" };
-Var cv_collapseTo   { "cl_fp_legs_collapse_to",       "spine_3", "Hidden bones are squashed onto this bone (pelvis folds the cut-off torso into the hips)" };
-Var cv_collapseDown { "cl_fp_legs_collapse_down",     "3",    "...and this many units below it" };
+Var cv_hideRoots    { "cl_fp_legs_hide_roots",        "spine_0", "Comma separated bones to hide, with everything attached below them (spine_0 leaves only hips and legs)" };
+Var cv_collapseTo   { "cl_fp_legs_collapse_to",       "pelvis", "Hidden bones are squashed onto this bone (pelvis folds the cut-off torso into the hips)" };
+Var cv_collapseDown { "cl_fp_legs_collapse_down",     "-6",    "...and this many units below it" };
 Var cv_shadowMode   { "cl_fp_legs_shadow_mode",       "2",    "Your own shadow in first person: 0 none, 1 legs only, 2 full body + gun, 3 full body + gun minus shadow_hide_roots", 0, 3 };
 Var cv_shadowHide   { "cl_fp_legs_shadow_hide_roots", "neck_0", "Bones left out of the shadow with shadow_mode 3" };
 Var cv_shadowGun    { "cl_fp_legs_shadow_gun",        "1",    "EXPERIMENTAL: draw your gun in the shadow (shadow_mode 2 and 3)", 0, 1 };
@@ -321,7 +323,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -392,6 +394,7 @@ void SyncConfig(bool force = false) {
     g_enabled          = g_cfg.enabled;
     g_cfg.cs2Anims     = cv_cs2Anims.Bool();
     g_cfg.back         = cv_back.Float();
+    g_cfg.side         = cv_side.Float();
     g_cfg.down         = cv_down.Float();
     g_cfg.crouchBack   = cv_crouchBack.Float();
     g_cfg.crouchAlpha  = cv_crouchAlpha.Float();
@@ -734,7 +737,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
         float horiz2 = p.x * p.x + p.y * p.y;
         if (horiz2 < dist0 * dist0) drop = std::max(drop, -std::sqrt(dist0 * dist0 - horiz2) - p.z);
     }
-    d.z = (g_cfg.hipUp - std::min(drop, 12.0f)) * w;
+    d.z = (g_cfg.hipUp * (1.0f - g_drawDuck) - std::min(drop, 12.0f)) * w; // no raise when crouched
     // Body (and hips) move back.
     for (int i = 0; i < n; ++i)
         if (g_rig.tag[i] == kTagBody) { m[i].m[0][3] += d.x; m[i].m[1][3] += d.y; m[i].m[2][3] += d.z; }
@@ -748,6 +751,12 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
         V3 u = Norm(toA);
         float maxd = (L1 + L2) * 0.999f;
         V3 A2 = A;
+        // Hips raised further than the leg is long: stretch the thigh and calf (up to 25%)
+        // so the foot stays on the ground.
+        if (dist > maxd && g_cfg.hipUp > 0.0f) {
+            float stretch = std::min(dist / maxd, 1.25f);
+            L1 *= stretch; L2 *= stretch; maxd *= stretch;
+        }
         if (dist > maxd) { dist = maxd; A2 = Add(H2, Mul(u, dist)); } // can't reach: foot follows a bit
         float a = (L1 * L1 - L2 * L2 + dist * dist) / (2.0f * dist);
         float h = std::sqrt(std::max(L1 * L1 - a * a, 0.0f));
@@ -780,7 +789,8 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
     }
 }
 // shift: 0 = none, 1 = legs (back + down + jitter fix), 2 = shadow (back only)
-enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2 };
+enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2, kShiftAnim = 3 }; // Anim: CS2 pose only, for the shadow
+float g_viewFollowYaw = 0.0f; // g_followYaw of the last main-view draw, reused by the shadow
 // Advance the CS2 animation from how the player moved since the last frame. Velocity comes
 // from the (interpolated) render origin, so it also works for spectated players.
 void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
@@ -830,12 +840,13 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         yawDeg += g_followYaw;
     }
     // Replace CS:GO's lower body with the CS2 pose; the camera offsets below go on top.
-    if (shift == kShiftLegs && g_cfg.cs2Anims && g_animReady && g_rig.ok && static_cast<int>(g_rig.parent.size()) >= n) {
+    if ((shift == kShiftLegs || shift == kShiftAnim) && g_cfg.cs2Anims && g_animReady && g_rig.ok && static_cast<int>(g_rig.parent.size()) >= n) {
         static Mat34 scratch[kMaxBones];
-        Cs2Anim::Apply(m, scratch, n, g_rig.drive, g_rig.parent.data(), g_rig.inSpine.data(), g_drawOrg, yawDeg,
+        Cs2Anim::Apply(m, scratch, n, g_rig.drive, g_rig.parent.data(), g_rig.inSpine.data(), g_drawOrg,
+            shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg, // only the legs turn, so the gun stays in the hands
             g_animPose, g_animState.weight);
     }
-    if (shift == kShiftLegs && g_cfg.hipBack != 0.0f) ApplyHipBack(m, n, yawDeg);
+    if (shift == kShiftLegs && (g_cfg.hipBack != 0.0f || g_cfg.hipUp != 0.0f)) ApplyHipBack(m, n, yawDeg);
     // Bend the torso back from the bottom of the spine, so the part you can see (the
     // belly, with HideRoots set higher up) leans away from the camera like in CS2.
     if (shift == kShiftLegs && g_cfg.spineTilt != 0.0f && g_rig.ok && g_rig.spine0 >= 0 && g_rig.spine0 < n &&
@@ -865,11 +876,15 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         V3 at = Pos(p);
         RotateBone(p, R, at, at);
     }
-    if (shift != kShiftNone) {
+    if (shift == kShiftLegs || shift == kShiftShadow) {
     float yaw = yawDeg * 3.14159265f / 180.0f;
     float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck : 0.0f);
     float dx = -std::cos(yaw) * back;
     float dy = -std::sin(yaw) * back;
+    if (shift == kShiftLegs) { // right of yaw is (sin, -cos)
+        dx += std::sin(yaw) * g_cfg.side;
+        dy -= std::cos(yaw) * g_cfg.side;
+    }
     float dz = shift == kShiftLegs ? -g_cfg.down + g_drawZFix : 0.0f;
     for (int i = 0; i < n; ++i) {
         m[i].m[0][3] += dx; m[i].m[1][3] += dy; m[i].m[2][3] += dz;
@@ -969,6 +984,11 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
     else if (g_cfg.shadowMode == 1)   { plan = &g_plan; shift = kShiftLegs; }
     else if (g_cfg.shadowMode == 3)   { plan = &g_shadowPlan; shift = shadowShift; }
     else if (g_cfg.shadowMode == 2 && shadowShift) { plan = &g_fullPlan; shift = shadowShift; }
+    // Full-body shadow (modes 2 and 3): same lower-body pose as the legs you see.
+    if (shadow && shift == kShiftNone && (g_cfg.shadowMode == 2 || g_cfg.shadowMode == 3) && g_cfg.cs2Anims && g_animReady) {
+        if (g_cfg.shadowMode == 2) plan = &g_fullPlan;
+        shift = kShiftAnim;
+    }
     bool edit = g_fpActive && g_bonesOn && plan && cache && (n = EnsurePlan(ent)) > 0 && plan->numBones > 0;
     uint8_t fadedInst[16] = {};   // our copy of RenderableInstance_t with a lower alpha
     const uint8_t* drawInst = instance;
@@ -1019,7 +1039,10 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
         if (IsSpectatedView(ent) && (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 2) != 0) duck = 1.0f;
         if (duck < 0.0f) duck = 0.0f; if (duck > 1.0f) duck = 1.0f;
         g_drawDuck = duck;
-        if (!shadow) UpdateCs2Anim(ent, g_drawYaw + g_followYaw, duck);
+        if (!shadow) {
+            g_viewFollowYaw = g_followYaw;
+            UpdateCs2Anim(ent, g_drawYaw + g_followYaw, duck);
+        }
         // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
 
 
