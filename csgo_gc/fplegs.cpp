@@ -22,6 +22,7 @@
 #if defined(_WIN32) && !defined(_WIN64) && defined(_MSC_VER)
 
 #include "config.h"
+#include "fplegs_cs2anim.h"
 #include "fplegs_cvar.h"
 #include "fplegs_netvar.h"
 
@@ -112,6 +113,7 @@ struct Mat34 { float m[3][4]; };
 // ---------------------------------------------------------------------------
 struct Config {
     bool        enabled   = true;
+    bool        cs2Anims  = true;    // play CS2's lower-body animations instead of CS:GO's
     float       back      = 4.0f;   // units to push the body back along body yaw
     float       down      = 0.0f;   // units to lower the body (negative raises)
     bool        debug3p   = false;  // also apply bone edits in third person (diagnostic)
@@ -292,6 +294,7 @@ std::vector<std::string> SplitList(const std::string& s) {
 using FpCvar::Var;
 //                          name                            default   help                                                             min   max
 Var cv_enable       { "cl_fp_legs_enable",            "1",    "1 = show your legs in first person, 0 = off (bind a key with: toggle cl_fp_legs_enable)", 0, 1 };
+Var cv_cs2Anims     { "cl_fp_legs_cs2_anims",         "1",    "1 = legs play CS2's walk/run/crouch/jump/land animations, 0 = CS:GO's own", 0, 1 };
 Var cv_back         { "cl_fp_legs_back",              "0",    "Units to push the body back so the camera isn't inside the torso (try 0-8)" };
 Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower the body (negative raises it)" };
 Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "0",    "Extra units the legs are pushed back when fully crouched" };
@@ -318,7 +321,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_back, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -387,6 +390,7 @@ void SyncConfig(bool force = false) {
 
     g_cfg.enabled      = cv_enable.Bool();
     g_enabled          = g_cfg.enabled;
+    g_cfg.cs2Anims     = cv_cs2Anims.Bool();
     g_cfg.back         = cv_back.Float();
     g_cfg.down         = cv_down.Float();
     g_cfg.crouchBack   = cv_crouchBack.Float();
@@ -633,8 +637,14 @@ struct LegRig {
     int pelvis = -1, spine0 = -1;
     std::vector<uint8_t> inSpine;   // spine_0 and everything attached above it
     std::vector<uint8_t> tag, side;
+    std::vector<int> parent;
+    int drive[Cs2Anim::kNumDriven];
     bool ok = false;
 } g_rig;
+
+Cs2Anim::State g_animState;
+Cs2Anim::Pose  g_animPose;
+bool           g_animReady = false;
 
 bool BuildRig(const char* sh) {
     int num = *reinterpret_cast<const int*>(sh + kHdr_NumBones);
@@ -643,11 +653,16 @@ bool BuildRig(const char* sh) {
     g_rig.hdr = sh;
     if (num <= 0 || num > kMaxBones || idx <= 0) return false;
     g_rig.tag.assign(num, kTagBody); g_rig.side.assign(num, 0); g_rig.inSpine.assign(num, 0);
+    g_rig.parent.assign(num, -1);
+    for (int &d : g_rig.drive) d = -1;
     static const char* names[3][2] = { { "leg_upper_L", "leg_upper_R" }, { "leg_lower_L", "leg_lower_R" }, { "ankle_L", "ankle_R" } };
     for (int i = 0; i < num; ++i) {
         const char* bone = sh + idx + i * kBone_Stride;
         const char* name = bone + *reinterpret_cast<const int*>(bone + kBone_NameIndex);
         int parent = *reinterpret_cast<const int*>(bone + kBone_Parent);
+        g_rig.parent[i] = parent;
+        for (int d = 0; d < Cs2Anim::kNumDriven; ++d)
+            if (_stricmp(name, Cs2Anim::kBoneNames[d]) == 0) g_rig.drive[d] = i;
         if (parent >= 0 && parent < i) { g_rig.tag[i] = g_rig.tag[parent]; g_rig.side[i] = g_rig.side[parent]; }
         if (_stricmp(name, "pelvis") == 0) g_rig.pelvis = i;
         if (parent >= 0 && parent < i) g_rig.inSpine[i] = g_rig.inSpine[parent];
@@ -766,6 +781,40 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
 }
 // shift: 0 = none, 1 = legs (back + down + jitter fix), 2 = shadow (back only)
 enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2 };
+// Advance the CS2 animation from how the player moved since the last frame. Velocity comes
+// from the (interpolated) render origin, so it also works for spectated players.
+void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
+    static LARGE_INTEGER freq{}, last{};
+    static float lastOrg[3] = {};
+    static char* lastEnt = nullptr;
+    if (!g_cfg.cs2Anims) { g_animReady = false; g_animState.init = false; return; }
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    float dt = last.QuadPart ? float(now.QuadPart - last.QuadPart) / float(freq.QuadPart) : 1.0f;
+    if (dt <= 0.0005f && ent == lastEnt) return; // extra render pass in the same frame
+
+    float v[3] = {};
+    for (int i = 0; i < 3; ++i) v[i] = (g_drawOrg[i] - lastOrg[i]) / dt;
+    // new player, long pause or teleport: start over
+    if (ent != lastEnt || dt > 0.5f || v[0] * v[0] + v[1] * v[1] > 1500.0f * 1500.0f) {
+        g_animState.init = false;
+        v[0] = v[1] = v[2] = 0.0f;
+    }
+    last = now; lastEnt = ent;
+    std::memcpy(lastOrg, g_drawOrg, sizeof(lastOrg));
+
+    float yaw = yawDeg * 3.14159265f / 180.0f, c = std::cos(yaw), s = std::sin(yaw);
+    Cs2Anim::Input in;
+    in.forward = v[0] * c + v[1] * s;
+    in.left = -v[0] * s + v[1] * c;
+    in.up = v[2];
+    in.duck = duck;
+    in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
+    in.dt = dt;
+    g_animPose = Cs2Anim::Update(g_animState, in);
+    g_animReady = true;
+}
+
 void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) {
     if (plan.numBones == 0) return;
     if (n > plan.numBones) n = plan.numBones;
@@ -779,6 +828,12 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         V3 o = { g_drawOrg[0], g_drawOrg[1], g_drawOrg[2] };
         for (int i = 0; i < n; ++i) RotateBone(m[i], R, o, o);
         yawDeg += g_followYaw;
+    }
+    // Replace CS:GO's lower body with the CS2 pose; the camera offsets below go on top.
+    if (shift == kShiftLegs && g_cfg.cs2Anims && g_animReady && g_rig.ok && static_cast<int>(g_rig.parent.size()) >= n) {
+        static Mat34 scratch[kMaxBones];
+        Cs2Anim::Apply(m, scratch, n, g_rig.drive, g_rig.parent.data(), g_rig.inSpine.data(), g_drawOrg, yawDeg,
+            g_animPose, g_animState.weight);
     }
     if (shift == kShiftLegs && g_cfg.hipBack != 0.0f) ApplyHipBack(m, n, yawDeg);
     // Bend the torso back from the bottom of the spine, so the part you can see (the
@@ -964,6 +1019,7 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
         if (IsSpectatedView(ent) && (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 2) != 0) duck = 1.0f;
         if (duck < 0.0f) duck = 0.0f; if (duck > 1.0f) duck = 1.0f;
         g_drawDuck = duck;
+        if (!shadow) UpdateCs2Anim(ent, g_drawYaw + g_followYaw, duck);
         // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
 
 
