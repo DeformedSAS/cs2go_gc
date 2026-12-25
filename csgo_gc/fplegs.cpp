@@ -23,6 +23,7 @@
 
 #include "config.h"
 #include "fplegs_cs2anim.h"
+#include <fstream>
 #include "fplegs_cvar.h"
 #include "fplegs_netvar.h"
 
@@ -123,10 +124,10 @@ struct Config {
     float       crouchAlpha = 0.35f; // leg opacity when fully crouched (1 = no fade)
     float       heightSmooth = 0.15f; // seconds; removes body bob vs camera (0 = off)
     float       crouchBack   = 4.0f;  // extra units pushed back when fully crouched
-    float       hipBack      = 10.0f;  // units the hips move back while the feet stay planted (leg IK)
+    float       hipBack      = 12.0f;  // units the hips move back while the feet stay planted (leg IK)
     bool        strict       = true;  // only the visibility update hears "yes, draw the local player"
-    float       hipUp        = 0.0f;  // units the hips are raised (with HipBack)
-    bool        hipDrop      = true; // also lower the hips so straight legs still reach the feet
+    float       hipUp        = 8.0f;  // units the hips are raised (with HipBack)
+    bool        hipDrop      = false; // also lower the hips so straight legs still reach the feet
     float       bodyFollow   = 1.0f;  // 0..1: how much the legs-view body snaps to where you look
     float       spineTilt    = 0.0f; // degrees the visible torso (spine_0 and up) is bent back
     float       pelvisTilt   = 0.0f; // degrees the pelvis is tipped back so the cut-off waist faces away
@@ -306,9 +307,9 @@ Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower th
 Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "4",    "Extra units the legs are pushed back when fully crouched" };
 Var cv_crouchAlpha  { "cl_fp_legs_crouch_alpha",      "0.35", "Leg opacity when fully crouched (may have no effect: player models are compiled opaque)", 0, 1 };
 Var cv_heightSmooth { "cl_fp_legs_height_smoothing",  "0",    "Smooths body bob vs the camera when crouching/landing, in seconds (0 = off)", 0, 1 };
-Var cv_hipBack      { "cl_fp_legs_hip_back",          "10",    "Move the hips back this many units while the feet stay planted (0 = off, try 6-14)" };
-Var cv_hipUp        { "cl_fp_legs_hip_up",            "0",    "Raise the hips by this many units together with hip_back (try 0-6)" };
-Var cv_hipDrop      { "cl_fp_legs_hip_drop",          "1",    "1 = also lower the hips so straight legs still reach the feet (bends the knees more)", 0, 1 };
+Var cv_hipBack      { "cl_fp_legs_hip_back",          "12",    "Move the hips back this many units while the feet stay planted (0 = off, try 6-14)" };
+Var cv_hipUp        { "cl_fp_legs_hip_up",            "8",    "Raise the hips by this many units together with hip_back (try 0-6)" };
+Var cv_hipDrop      { "cl_fp_legs_hip_drop",          "0",    "1 = also lower the hips so straight legs still reach the feet (bends the knees more)", 0, 1 };
 Var cv_pelvisTilt   { "cl_fp_legs_pelvis_tilt",       "0",    "Tip the pelvis back by this many degrees (0 = off, try 20-60)" };
 Var cv_spineTilt    { "cl_fp_legs_spine_tilt",        "0",   "Bend the visible torso back by this many degrees (0 = off, try 20-70)" };
 Var cv_bodyFollow   { "cl_fp_legs_body_follow",       "1",    "0..1: how quickly the body turns to where you look (1 = instantly like CS2, 0 = CS:GO behaviour)", 0, 1 };
@@ -448,6 +449,54 @@ std::atomic<int>   g_convarTries{ 0 };
 constexpr DWORD kConvarSettleMs = 3000;  // give the menu a moment after the hooks went in
 constexpr DWORD kConvarRetryMs  = 500;
 constexpr int   kConvarMaxTries = 240;   // ~2 minutes, then give up
+
+// The convars are created after the game has already run config.cfg, so FCVAR_ARCHIVE can't
+// restore them. Changed values are kept in our own file instead.
+constexpr const char* kSavedSettingsPath = "cs2go/gc/fplegs_settings.txt";
+constexpr int kNumSettings = static_cast<int>(sizeof(g_vars) / sizeof(g_vars[0]));
+std::string g_savedValues[kNumSettings]; // backs Var::savedValue
+std::string g_savedText;                 // what the file currently holds
+
+bool IsPersisted(const Var& v) { // diagnostics shouldn't stick between sessions
+    return !std::strstr(v.name, "_diag") && !std::strstr(v.name, "_debug");
+}
+
+void LoadSettings() {
+    std::ifstream file(kSavedSettingsPath);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t space = line.find(' ');
+        if (space == std::string::npos) continue;
+        std::string name = line.substr(0, space);
+        for (int i = 0; i < kNumSettings; ++i) {
+            if (name != g_vars[i]->name || !IsPersisted(*g_vars[i])) continue;
+            g_savedValues[i] = line.substr(space + 1);
+            g_vars[i]->savedValue = g_savedValues[i].c_str();
+        }
+    }
+}
+
+// Only values that differ from the default are written, so new defaults still reach
+// every setting you never touched.
+std::string SettingsText() {
+    std::string text;
+    for (const Var* v : g_vars)
+        if (IsPersisted(*v) && std::strcmp(v->String(), v->defaultValue) != 0)
+            text += std::string(v->name) + " " + v->String() + "\n";
+    return text;
+}
+
+void SaveSettingsIfChanged() {
+    static DWORD last = 0;
+    DWORD now = GetTickCount();
+    if (!g_convarsDone.load() || !g_vars[0]->object || now - last < 1000) return;
+    last = now;
+    std::string text = SettingsText();
+    if (text == g_savedText) return;
+    std::ofstream file(kSavedSettingsPath, std::ios::trunc);
+    if (file << text) g_savedText = text;
+}
 
 void TryRegisterConvars() {
     if (g_convarsDone.load() || !g_convarsWanted.load() || !g_hooksReady.load()) return;
@@ -721,6 +770,16 @@ static void RotateBone(Mat34& m, const float R[3][3], V3 pivotOld, V3 pivotNew) 
     }
 }
 
+// How far forward of the idle pose the current animation carries the hips. Walking, running and
+// especially crouch-walking bring the open waist into view unless this is taken back out.
+float MovingHipOffset() {
+    if (!g_cfg.cs2Anims || !g_animReady) return 0.0f;
+    float stand = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kIdle].first][0];
+    float crouch = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kCrouchIdle].first][0];
+    float idle = stand + (crouch - stand) * g_drawDuck;
+    return std::max(0.0f, g_animPose.v[0] - idle) * g_animState.weight;
+}
+
 void ApplyHipBack(Mat34* m, int n, float yawDeg) {
     if (!g_rig.ok || static_cast<int>(g_rig.tag.size()) < n) return;
     float yaw = yawDeg * 3.14159265f / 180.0f;
@@ -728,6 +787,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
     if (w <= 0.001f) return;
     V3 fwd = { std::cos(yaw), std::sin(yaw), 0.0f };
     float hipBack = g_cfg.hipBack + (g_cfg.crouchHipBack - g_cfg.hipBack) * g_drawDuck;
+    hipBack += MovingHipOffset() * g_drawDuck; // crouched: move only the hips, so the feet stay in view
     V3 d = { -fwd.x * hipBack * w, -fwd.y * hipBack * w, 0.0f };
     static Mat34 orig[kMaxBones];
     std::memcpy(orig, m, sizeof(Mat34) * n);
@@ -885,7 +945,7 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     }
     if (shift == kShiftLegs || shift == kShiftShadow) {
     float yaw = yawDeg * 3.14159265f / 180.0f;
-    float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck : 0.0f);
+    float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck + MovingHipOffset() * (1.0f - g_drawDuck) : 0.0f);
     float dx = -std::cos(yaw) * back;
     float dy = -std::sin(yaw) * back;
     if (shift == kShiftLegs) { // right of yaw is (sin, -cos)
@@ -1318,6 +1378,8 @@ DWORD WINAPI InitThread(LPVOID) {
     // Until the convars exist (or if registering them fails) the hooks run on the
     // defaults from config.txt.
     ApplyConfigDefaults();
+    LoadSettings();
+    g_savedText = SettingsText();
     SyncConfig(true);
 
     o_GetRenderAngles = reinterpret_cast<GetRenderAngles_t>(vt[kSlot_GetRenderAngles]);
@@ -1389,6 +1451,7 @@ DWORD WINAPI InitThread(LPVOID) {
 
 void FpLegsTick() {
     TryRegisterConvars();
+    SaveSettingsIfChanged();
     TryResolveSpectateOffsets();
 }
 

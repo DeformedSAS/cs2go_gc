@@ -162,7 +162,7 @@ const char *Var::String() const
 {
     if (!object)
     {
-        return defaultValue;
+        return savedValue ? savedValue : defaultValue;
     }
 
     const char *string = *reinterpret_cast<const char *const *>(static_cast<const uint8_t *>(object) + kOffString);
@@ -182,7 +182,8 @@ static void *CreateClone(const void *donor, const Var &var)
     constexpr size_t capacity = kStringBuffer;
     const uint32_t self = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object));
 
-    const double number = atof(var.defaultValue);
+    const char *initial = var.savedValue ? var.savedValue : var.defaultValue;
+    const double number = atof(initial);
     const float floatValue = static_cast<float>(number);
     uint32_t floatBits;
     memcpy(&floatBits, &floatValue, sizeof(floatBits));
@@ -194,7 +195,7 @@ static void *CreateClone(const void *donor, const Var &var)
     Put<uint32_t>(object, kOffFlags, 0);
     Put<void *>(object, kOffParent, object);
     Put<const char *>(object, kOffDefault, DupString(var.defaultValue, strlen(var.defaultValue) + 1));
-    Put<char *>(object, kOffString, DupString(var.defaultValue, capacity));
+    Put<char *>(object, kOffString, DupString(initial, capacity));
     Put<int>(object, kOffStringLen, static_cast<int>(capacity));
 
     // the engine keeps both values XORed with the object's address and compares them against a
@@ -301,8 +302,8 @@ Result Register(Var *const *vars, int count)
 namespace FpCvar
 {
 
-const char *Var::String() const { return defaultValue; }
-float Var::Float() const { return static_cast<float>(atof(defaultValue)); }
+const char *Var::String() const { return savedValue ? savedValue : defaultValue; }
+float Var::Float() const { return static_cast<float>(atof(String())); }
 Result Register(Var *const *, int) { return Result::Failed; }
 
 } // namespace FpCvar

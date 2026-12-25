@@ -30,6 +30,7 @@ struct Var
     const char *name;
     const char *defaultValue; // can be changed until Register is called
     const char *help;
+    const char *savedValue{}; // value from the last session, set before Register; null = use the default
     bool hasMin{};
     bool hasMax{};
     float minValue{};
