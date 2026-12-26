@@ -118,6 +118,10 @@ struct Config {
     float       back      = -4.0f;   // units to push the body back along body yaw
     float       side      = 1.0f;   // units to move the legs to the right (negative = left)
     float       crouchJumpBack = 3.0f; // extra push back in a crouched jump
+    float       turnLimit = 50.0f;  // most the legs trail behind the view, degrees (0 = off)
+    float       turnStart = 25.0f;  // standing still, the feet stay put until the view is this far round
+    float       turnSpeed = 300.0f; // how fast they step round, deg/s
+    float       turnPivot = 0.5f;   // 0 = swing round the camera, 1 = round the hips
     float       moveBack  = 3.0f;    // extra hip push while moving
     float       crouchHipBack = 14.0f; // hip_back when fully crouched
     float       crouchHipDrop = 0.0f;  // 0..1: how much of hip_drop still applies when crouched
@@ -306,6 +310,10 @@ Var cv_side         { "cl_fp_legs_side",              "1",    "Units to move the
 Var cv_crouchHipBack { "cl_fp_legs_crouch_hip_back",  "14",   "hip_back used when fully crouched (hip_back is for standing)" };
 Var cv_crouchHipDrop { "cl_fp_legs_crouch_hip_drop",  "0",    "0..1: how much hip_drop still lowers the hips when crouched", 0, 1 };
 Var cv_crouchJumpBack { "cl_fp_legs_crouch_jump_back", "3",  "Extra units the legs are pushed back in a crouched jump" };
+Var cv_turnLimit    { "cl_fp_legs_turn_limit",        "50",  "Most the legs trail behind your view when you turn, degrees (0 = locked to the view)", 0, 90 };
+Var cv_turnStart    { "cl_fp_legs_turn_start",        "25",  "Standing still, the feet stay put until you have turned this many degrees", 0, 90 };
+Var cv_turnSpeed    { "cl_fp_legs_turn_speed",        "300", "How fast the legs step round to catch up, degrees per second", 30, 2000 };
+Var cv_turnPivot    { "cl_fp_legs_turn_pivot",        "0.5", "0 = trailing legs swing round the camera (feet stay put better), 1 = round the hips (waist stays hidden better)", 0, 1 };
 Var cv_moveBack     { "cl_fp_legs_move_back",         "3",    "Extra units the hips are pushed back while you move or jump" };
 Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower the body (negative raises it)" };
 Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "4",    "Extra units the legs are pushed back when fully crouched" };
@@ -332,7 +340,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -406,6 +414,10 @@ void SyncConfig(bool force = false) {
     g_cfg.side         = cv_side.Float();
     g_cfg.crouchHipBack = cv_crouchHipBack.Float();
     g_cfg.crouchHipDrop = cv_crouchHipDrop.Float();
+    g_cfg.turnLimit    = cv_turnLimit.Float();
+    g_cfg.turnStart    = cv_turnStart.Float();
+    g_cfg.turnSpeed    = cv_turnSpeed.Float();
+    g_cfg.turnPivot    = cv_turnPivot.Float();
     g_cfg.moveBack     = cv_moveBack.Float();
     g_cfg.crouchJumpBack = cv_crouchJumpBack.Float();
     g_cfg.down         = cv_down.Float();
@@ -709,6 +721,7 @@ struct LegRig {
 Cs2Anim::State g_animState;
 Cs2Anim::Pose  g_animPose;
 bool           g_animReady = false;
+float          g_turnLag = 0.0f; // degrees the view is ahead of the legs
 
 bool BuildRig(const char* sh) {
     int num = *reinterpret_cast<const int*>(sh + kHdr_NumBones);
@@ -872,7 +885,9 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     static LARGE_INTEGER freq{}, last{};
     static float lastOrg[3] = {};
     static char* lastEnt = nullptr;
-    if (!g_cfg.cs2Anims) { g_animReady = false; g_animState.init = false; return; }
+    if (!g_cfg.cs2Anims) { g_animReady = false; g_animState.init = false; g_turnLag = 0.0f; return; }
+    static float legYaw = 0.0f;  // world yaw the legs face
+    static bool stepping = false;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = last.QuadPart ? float(now.QuadPart - last.QuadPart) / float(freq.QuadPart) : 1.0f;
@@ -896,6 +911,27 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     in.duck = duck;
     in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
     in.dt = dt;
+    // Legs trail the view like CS2's: standing, they stay put for small turns and step round
+    // for large ones; moving or in the air they catch up straight away.
+    float lag = std::remainder(yawDeg - legYaw, 360.0f);
+    if (!g_animState.init || g_cfg.turnLimit <= 0.0f) { lag = 0.0f; stepping = false; }
+    bool busy = !in.onGround || in.forward * in.forward + in.left * in.left > 20.0f * 20.0f;
+    if (std::fabs(lag) > g_cfg.turnStart) stepping = true;
+    in.turn = 0.0f;
+    float frame = std::min(dt, 0.1f);
+    if (busy) {
+        lag *= std::exp(-frame / 0.08f);
+        stepping = false;
+    } else if (stepping && frame > 0.0f) {
+        float step = std::max(-g_cfg.turnSpeed * frame, std::min(g_cfg.turnSpeed * frame, lag));
+        lag -= step;
+        in.turn = step / frame;
+        if (std::fabs(lag) < 0.5f) stepping = false;
+    }
+    lag = std::max(-g_cfg.turnLimit, std::min(g_cfg.turnLimit, lag));
+    legYaw = yawDeg - lag;
+    g_turnLag = lag;
+
     g_animPose = Cs2Anim::Update(g_animState, in);
     g_animReady = true;
 }
@@ -979,6 +1015,15 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     for (int i = 0; i < n; ++i) {
         m[i].m[0][3] += dx; m[i].m[1][3] += dy; m[i].m[2][3] += dz;
     }
+    }
+    // Swing the trailing legs round, after all the camera offsets (which are relative to the view).
+    if (shift == kShiftLegs && g_turnLag != 0.0f && g_rig.pelvis >= 0 && g_rig.pelvis < n) {
+        float a = -g_turnLag * 3.14159265f / 180.0f, c = std::cos(a), sn = std::sin(a);
+        float R[3][3] = { { c, -sn, 0 }, { sn, c, 0 }, { 0, 0, 1 } };
+        V3 hips = Pos(m[g_rig.pelvis]);
+        V3 o = { g_drawOrg[0] + (hips.x - g_drawOrg[0]) * g_cfg.turnPivot,
+                 g_drawOrg[1] + (hips.y - g_drawOrg[1]) * g_cfg.turnPivot, g_drawOrg[2] };
+        for (int i = 0; i < n; ++i) RotateBone(m[i], R, o, o);
     }
     if (legs && g_diagNoCollapse) return;
     int anchor = plan.anchor < n ? plan.anchor : 0;
@@ -1132,6 +1177,7 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
         if (!shadow) {
             g_viewFollowYaw = g_followYaw;
             UpdateCs2Anim(ent, g_drawYaw + g_followYaw, duck);
+            g_viewFollowYaw -= g_turnLag; // the shadow's legs trail too
         }
         // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
 

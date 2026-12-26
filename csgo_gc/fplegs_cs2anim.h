@@ -22,12 +22,14 @@ struct Input {
     float duck;              // 0..1
     bool  onGround;
     float dt;                // seconds since the last call
+    float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
 struct State {
     bool  init = false;
     float forward = 0, left = 0;  // smoothed velocity
     float phase = 0;              // position in the walk/run cycle, 0..1
+    float turnBlend = 0, turnPhase = 0, turnSide = 1;
     float ground = 1;             // 0 = air pose, 1 = ground pose
     float airTime = 0, airShown = 0, landTime = 10, fallSpeed = 0, landSpeed = 0;
     float lastUp = 0, steady = 0; // time spent off the ground without gravity (ladder, noclip)
@@ -137,6 +139,22 @@ inline Pose Update(State &s, const Input &in)
     Blend(stand, walk.v, moving);
     Blend(crouch, sneak.v, moving);
     Blend(stand, crouch.v, duck);
+
+    // turning on the spot: mix in a bit of CS2's side step so the feet lift as they come round
+    float wantTurn = Saturate(std::fabs(in.turn) / 150.0f) * (1.0f - moving);
+    s.turnBlend += (wantTurn - s.turnBlend) * (1.0f - std::exp(-dt / 0.07f));
+    if (std::fabs(in.turn) > 1.0f) {
+        s.turnSide = in.turn > 0 ? 1.0f : -1.0f;
+        s.turnPhase += std::fabs(in.turn) * dt / 180.0f;
+        s.turnPhase -= std::floor(s.turnPhase);
+    }
+    if (s.turnBlend > 0.001f) {
+        int side = s.turnSide > 0 ? 2 : 6; // walk left / right
+        Pose step = Sample(kWalk + side, s.turnPhase, true);
+        Pose low = Sample(kCrouchWalk + (s.turnSide > 0 ? 1 : 3), s.turnPhase, true);
+        Blend(step, low.v, duck);
+        Blend(stand, step.v, 0.35f * s.turnBlend);
+    }
 
     // advance the cycle by distance travelled, so the feet don't slide
     float stride = walkStride + (runStride - walkStride) * running;
