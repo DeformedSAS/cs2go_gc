@@ -121,9 +121,10 @@ struct Config {
     float       ladderStride = 64.0f; // height climbed per step cycle
     float       ladderCrouch = 12.0f; // how far the hips drop when crouched on a ladder
     float       ladderUp = 6.0f;     // on ladders: hips raised this far
-    bool        mj = false;          // easter egg lean
+    float       mjDistance = 60.0f;  // how far you can get from your feet
+    bool        mj = true;           // easter egg lean
     int         mjKey = 18;          // virtual-key code that toggles it (18 = Alt)
-    float       mjAngle = 35.0f;
+    float       mjAngle = 60.0f;
     float       ladderShift = 8.0f;  // on ladders: the whole legs moved back from the camera
     float       ladderBack = 10.0f; // on ladders: hips pushed this far back from the rungs
     float       turnLimit = 50.0f;  // most the legs trail behind the view, degrees (0 = off)
@@ -322,9 +323,10 @@ Var cv_crouchJumpBack { "cl_fp_legs_crouch_jump_back", "3",  "Extra units the le
 Var cv_ladderStride { "cl_fp_legs_ladder_stride",     "64",  "Height climbed per step cycle on ladders (bigger = slower legs)", 16, 256 };
 Var cv_ladderCrouch { "cl_fp_legs_ladder_crouch",     "12",  "How far the hips drop when you crouch on a ladder" };
 Var cv_ladderUp     { "cl_fp_legs_ladder_up",         "6",   "On ladders, units the hips are raised" };
-Var cv_mj           { "cl_fp_legs_mj",                "0",   "Easter egg: smooth criminal lean toward the side you last strafed" };
-Var cv_mjKey        { "cl_fp_legs_mj_key",            "18",  "Key code that toggles the lean (18 = Alt, 0 = no key)" };
-Var cv_mjAngle      { "cl_fp_legs_mj_angle",          "35",  "How far the lean goes, degrees", 0, 60 };
+Var cv_mj           { "cl_fp_legs_mj",                "1",   "Easter egg: hold the key to plant your feet and lean" };
+Var cv_mjDistance   { "cl_fp_legs_mj_distance",       "60",  "How far you can get from your planted feet before they let go (39 = 1 m)", 10, 120 };
+Var cv_mjKey        { "cl_fp_legs_mj_key",            "18",  "Key code to hold for the lean (18 = Alt, 0 = no key)" };
+Var cv_mjAngle      { "cl_fp_legs_mj_angle",          "60",  "Steepest the lean gets, degrees", 0, 60 };
 Var cv_ladderShift  { "cl_fp_legs_ladder_shift",      "8",   "On ladders, units the whole legs are moved back (hides the waist)" };
 Var cv_ladderBack   { "cl_fp_legs_ladder_back",       "10",  "On ladders, units the hips are pushed back from the rungs (hides the waist)" };
 Var cv_turnLimit    { "cl_fp_legs_turn_limit",        "50",  "Most the legs trail behind your view when you turn, degrees (0 = locked to the view)", 0, 90 };
@@ -357,7 +359,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_ladderUp, &cv_mj, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_ladderUp, &cv_mj, &cv_mjDistance, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -437,6 +439,7 @@ void SyncConfig(bool force = false) {
     g_cfg.ladderShift  = cv_ladderShift.Float();
     g_cfg.ladderUp     = cv_ladderUp.Float();
     g_cfg.mj           = cv_mj.Bool();
+    g_cfg.mjDistance   = cv_mjDistance.Float();
     g_cfg.mjKey        = cv_mjKey.Int();
     g_cfg.mjAngle      = cv_mjAngle.Float();
     g_cfg.turnLimit    = cv_turnLimit.Float();
@@ -750,7 +753,7 @@ Cs2Anim::Pose  g_animPose;
 bool           g_animReady = false;
 float          g_turnLag = 0.0f; // degrees the view is ahead of the legs
 bool           g_onLadder = false;
-float          g_mjLean = 0.0f;      // current easter egg lean, degrees (+ = left)
+float          g_mjOffset[2] = {};   // easter egg: from the player to the planted feet
 float          g_ladderYaw = 0.0f;   // facing the ladder
 constexpr uintptr_t kOff_MoveType = 0x25C; // m_MoveType; 9 = MOVETYPE_LADDER
 
@@ -971,19 +974,27 @@ void MatchShadowFeet(Mat34* m, int n) {
     if (g_visFootValid) SolveFeet(m, n, g_visFoot);
 }
 
-// Easter egg: tip the whole body over from the ankles, feet staying flat on the floor.
-void ApplySmoothCriminal(Mat34* m, int n, float yawDeg) {
-    if (std::fabs(g_mjLean) < 0.1f || !g_rig.ok || static_cast<int>(g_rig.tag.size()) < n
+// Easter egg: the feet stay where the key was pressed and the body tips stiffly from the
+// ankles after the player, like CS2's leaning bug.
+void ApplySmoothCriminal(Mat34* m, int n) {
+    float d = std::sqrt(g_mjOffset[0] * g_mjOffset[0] + g_mjOffset[1] * g_mjOffset[1]);
+    if (d < 0.5f || !g_rig.ok || static_cast<int>(g_rig.tag.size()) < n
         || g_rig.foot[0] >= n || g_rig.foot[1] >= n) return;
     Mat34 feet[2];
+    for (int i = 0; i < n; ++i) { // move everything back to the planted spot
+        m[i].m[0][3] += g_mjOffset[0];
+        m[i].m[1][3] += g_mjOffset[1];
+    }
     for (int sd = 0; sd < 2; ++sd) {
         feet[sd] = m[g_rig.foot[sd]];
         for (int r = 0; r < 3; ++r) feet[sd].m[r][3] -= g_drawOrg[r];
     }
     V3 pivot = Mul(Add(Pos(m[g_rig.foot[0]]), Pos(m[g_rig.foot[1]])), 0.5f);
-    float yaw = yawDeg * 3.14159265f / 180.0f, t = -g_mjLean * 3.14159265f / 180.0f; // + lean = left
-    float x = std::cos(yaw), y = std::sin(yaw), c = std::cos(t), s = std::sin(t), k = 1.0f - c;
-    float R[3][3] = { { c + x * x * k, x * y * k, y * s }, { x * y * k, c + y * y * k, -x * s }, { -y * s, x * s, c } };
+    // far enough to keep the head over the player, up to the angle limit
+    float t = std::min(std::asin(std::min(d / 64.0f, 0.99f)), g_cfg.mjAngle * 3.14159265f / 180.0f);
+    float x = g_mjOffset[1] / d, y = -g_mjOffset[0] / d; // axis: across the direction of travel
+    float c = std::cos(t), sn = std::sin(t), k = 1.0f - c;
+    float R[3][3] = { { c + x * x * k, x * y * k, y * sn }, { x * y * k, c + y * y * k, -x * sn }, { -y * sn, x * sn, c } };
     for (int i = 0; i < n; ++i)
         if (g_rig.tag[i] != kTagFoot) RotateBone(m[i], R, pivot, pivot);
     SolveFeet(m, n, feet);
@@ -1055,19 +1066,34 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     legYaw = yawDeg - lag;
     g_turnLag = lag;
 
-    g_animPose = Cs2Anim::Update(g_animState, in);
-
-    // Easter egg: the key flips the lean while the game window has focus.
-    static bool keyWasDown = false, toggled = false;
-    static float side = 1.0f;
+    // Easter egg: while the key is held the feet stay put, until you get too far from them.
+    static float anchor[2] = {};
+    static bool planted = false, spent = false;
     DWORD foreground = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-    bool keyDown = g_cfg.mjKey > 0 && foreground == GetCurrentProcessId() && (GetAsyncKeyState(g_cfg.mjKey) & 0x8000) != 0;
-    if (keyDown && !keyWasDown) toggled = !toggled;
-    keyWasDown = keyDown;
-    if (std::fabs(in.left) > 40.0f) side = in.left > 0.0f ? 1.0f : -1.0f;
-    float want = (toggled != g_cfg.mj) && in.onGround ? side * g_cfg.mjAngle : 0.0f;
-    g_mjLean += (want - g_mjLean) * (1.0f - std::exp(-frame / 0.15f));
+    bool held = g_cfg.mj && g_cfg.mjKey > 0 && foreground == GetCurrentProcessId()
+        && (GetAsyncKeyState(g_cfg.mjKey) & 0x8000) != 0;
+    if (!held) { planted = false; spent = false; }
+    else if (!planted && !spent && in.onGround) {
+        planted = true; anchor[0] = g_drawOrg[0]; anchor[1] = g_drawOrg[1];
+    }
+    if (planted) {
+        float dx = anchor[0] - g_drawOrg[0], dy = anchor[1] - g_drawOrg[1];
+        if (!in.onGround || dx * dx + dy * dy > g_cfg.mjDistance * g_cfg.mjDistance) {
+            planted = false; spent = true; // let go; release the key to use it again
+        } else {
+            g_mjOffset[0] = dx; g_mjOffset[1] = dy;
+            in.forward = in.left = 0.0f; // planted feet don't walk
+        }
+    }
+    if (!planted) { // ease back upright
+        float keep = std::exp(-frame / 0.1f);
+        g_mjOffset[0] *= keep; g_mjOffset[1] *= keep;
+    }
+    if (!g_animState.init) g_mjOffset[0] = g_mjOffset[1] = 0.0f;
+
+    g_animPose = Cs2Anim::Update(g_animState, in);
+
     g_animReady = true;
 }
 
@@ -1172,7 +1198,7 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     }
     if (shift == kShiftLegs) SaveVisibleFeet(m, n);
     if (shift == kShiftAnim && g_cfg.cs2Anims) MatchShadowFeet(m, n);
-    if (shift != kShiftNone && g_cfg.cs2Anims) ApplySmoothCriminal(m, n, shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg);
+    if (shift != kShiftNone && g_cfg.cs2Anims) ApplySmoothCriminal(m, n);
     if (legs && g_diagNoCollapse) return;
     int anchor = plan.anchor < n ? plan.anchor : 0;
     float ax = m[anchor].m[0][3], ay = m[anchor].m[1][3], az = m[anchor].m[2][3] - (&plan == &g_plan ? g_cfg.collapseDown : 0.0f);
