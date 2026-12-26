@@ -118,6 +118,7 @@ struct Config {
     float       back      = -4.0f;   // units to push the body back along body yaw
     float       side      = 1.0f;   // units to move the legs to the right (negative = left)
     float       crouchJumpBack = 3.0f; // extra push back in a crouched jump
+    float       ladderBack = 10.0f; // on ladders: hips pushed this far back from the rungs
     float       turnLimit = 50.0f;  // most the legs trail behind the view, degrees (0 = off)
     float       turnStart = 25.0f;  // standing still, the feet stay put until the view is this far round
     float       turnSpeed = 300.0f; // how fast they step round, deg/s
@@ -310,6 +311,7 @@ Var cv_side         { "cl_fp_legs_side",              "1",    "Units to move the
 Var cv_crouchHipBack { "cl_fp_legs_crouch_hip_back",  "14",   "hip_back used when fully crouched (hip_back is for standing)" };
 Var cv_crouchHipDrop { "cl_fp_legs_crouch_hip_drop",  "0",    "0..1: how much hip_drop still lowers the hips when crouched", 0, 1 };
 Var cv_crouchJumpBack { "cl_fp_legs_crouch_jump_back", "3",  "Extra units the legs are pushed back in a crouched jump" };
+Var cv_ladderBack   { "cl_fp_legs_ladder_back",       "10",  "On ladders, units the hips are pushed back from the rungs (hides the waist)" };
 Var cv_turnLimit    { "cl_fp_legs_turn_limit",        "50",  "Most the legs trail behind your view when you turn, degrees (0 = locked to the view)", 0, 90 };
 Var cv_turnStart    { "cl_fp_legs_turn_start",        "25",  "Standing still, the feet stay put until you have turned this many degrees", 0, 90 };
 Var cv_turnSpeed    { "cl_fp_legs_turn_speed",        "300", "How fast the legs step round to catch up, degrees per second", 30, 2000 };
@@ -340,7 +342,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderBack, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -414,6 +416,7 @@ void SyncConfig(bool force = false) {
     g_cfg.side         = cv_side.Float();
     g_cfg.crouchHipBack = cv_crouchHipBack.Float();
     g_cfg.crouchHipDrop = cv_crouchHipDrop.Float();
+    g_cfg.ladderBack   = cv_ladderBack.Float();
     g_cfg.turnLimit    = cv_turnLimit.Float();
     g_cfg.turnStart    = cv_turnStart.Float();
     g_cfg.turnSpeed    = cv_turnSpeed.Float();
@@ -610,6 +613,8 @@ void TryResolveSpectateOffsets() {
               FpNetvar::FindProp(rd, table, "m_hActiveWeapon", 0, 0, activeWeapon) &&
               FpNetvar::FindProp(rd, table, "m_iObserverMode", 0, 0, obsMode) &&
               FpNetvar::FindProp(rd, table, "m_hObserverTarget", 0, 0, obsTarget);
+    uint32_t ladderNormal = 0; // optional: without it, ladder legs face where you look
+    if (FpNetvar::FindProp(rd, table, "m_vecLadderNormal", 0, 0, ladderNormal)) g_offLadderNormal = ladderNormal;
     if (!ok) { giveUp("netvars not found"); return; }
 
     // The offsets this build already uses must come out of the same lookup, otherwise the
@@ -722,6 +727,10 @@ Cs2Anim::State g_animState;
 Cs2Anim::Pose  g_animPose;
 bool           g_animReady = false;
 float          g_turnLag = 0.0f; // degrees the view is ahead of the legs
+bool           g_onLadder = false;
+float          g_ladderYaw = 0.0f;   // facing the ladder
+uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
+constexpr uintptr_t kOff_MoveType = 0x25C; // m_MoveType; 9 = MOVETYPE_LADDER
 
 bool BuildRig(const char* sh) {
     int num = *reinterpret_cast<const int*>(sh + kHdr_NumBones);
@@ -801,14 +810,16 @@ float MovingHipOffset() {
     return (std::max(0.0f, g_animPose.v[0] - idle) + g_cfg.moveBack * moving) * g_animState.weight;
 }
 
-void ApplyHipBack(Mat34* m, int n, float yawDeg) {
+void ApplyHipBack(Mat34* m, int n, float yawDeg, float ladderBack = -1.0f) {
     if (!g_rig.ok || static_cast<int>(g_rig.tag.size()) < n) return;
     float yaw = yawDeg * 3.14159265f / 180.0f;
-    float w = g_hipBlend;                       // 0 in the air, 1 on the ground
+    bool ladder = ladderBack >= 0.0f;
+    float w = ladder ? 1.0f : g_hipBlend;       // 0 in the air, 1 on the ground
     if (w <= 0.001f) return;
     V3 fwd = { std::cos(yaw), std::sin(yaw), 0.0f };
     float hipBack = g_cfg.hipBack + (g_cfg.crouchHipBack - g_cfg.hipBack) * g_drawDuck;
     hipBack += MovingHipOffset() * g_drawDuck; // crouched: move only the hips, so the feet stay in view
+    if (ladder) hipBack = ladderBack;
     V3 d = { -fwd.x * hipBack * w, -fwd.y * hipBack * w, 0.0f };
     static Mat34 orig[kMaxBones];
     std::memcpy(orig, m, sizeof(Mat34) * n);
@@ -816,7 +827,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
     // feet off their spot. Lower the hips just enough that each foot stays as far from
     // its hip as before (the knees bend a little instead).
     float drop = 0.0f;
-    for (int sd = 0; g_cfg.hipDrop && sd < 2; ++sd) {
+    for (int sd = 0; g_cfg.hipDrop && !ladder && sd < 2; ++sd) {
         int ti = g_rig.thigh[sd], fi = g_rig.foot[sd];
         if (ti >= n || fi >= n) continue;
         V3 hip = Pos(orig[ti]), foot = Pos(orig[fi]);
@@ -826,6 +837,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
         if (horiz2 < dist0 * dist0) drop = std::max(drop, -std::sqrt(dist0 * dist0 - horiz2) - p.z);
     }
     d.z = (g_cfg.hipUp * (1.0f - g_drawDuck) - std::min(drop, 12.0f) * (1.0f + (g_cfg.crouchHipDrop - 1.0f) * g_drawDuck)) * w;
+    if (ladder) d.z = 0.0f;
     // Body (and hips) move back.
     for (int i = 0; i < n; ++i)
         if (g_rig.tag[i] == kTagBody) { m[i].m[0][3] += d.x; m[i].m[1][3] += d.y; m[i].m[2][3] += d.z; }
@@ -841,7 +853,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
         V3 A2 = A;
         // Hips raised further than the leg is long: stretch the thigh and calf (up to 25%)
         // so the foot stays on the ground.
-        if (dist > maxd && g_cfg.hipUp > 0.0f) {
+        if (dist > maxd && (g_cfg.hipUp > 0.0f || ladder)) {
             float stretch = std::min(dist / maxd, 1.25f);
             L1 *= stretch; L2 *= stretch; maxd *= stretch;
         }
@@ -940,7 +952,7 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     static LARGE_INTEGER freq{}, last{};
     static float lastOrg[3] = {};
     static char* lastEnt = nullptr;
-    if (!g_cfg.cs2Anims) { g_animReady = false; g_animState.init = false; g_turnLag = 0.0f; return; }
+    if (!g_cfg.cs2Anims) { g_animReady = false; g_animState.init = false; g_turnLag = 0.0f; g_onLadder = false; return; }
     static float legYaw = 0.0f;  // world yaw the legs face
     static bool stepping = false;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -966,6 +978,14 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     in.duck = duck;
     in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
     in.dt = dt;
+    g_onLadder = !in.onGround && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 9;
+    in.ladder = g_onLadder;
+    g_ladderYaw = yawDeg;
+    if (g_onLadder && g_offLadderNormal) { // the normal points from the ladder towards you
+        const float* normal = reinterpret_cast<const float*>(ent + g_offLadderNormal);
+        if (normal[0] * normal[0] + normal[1] * normal[1] > 0.25f)
+            g_ladderYaw = std::atan2(-normal[1], -normal[0]) * 180.0f / 3.14159265f;
+    }
     // Legs trail the view like CS2's: standing, they stay put for small turns and step round
     // for large ones; moving or in the air they catch up straight away.
     float lag = std::remainder(yawDeg - legYaw, 360.0f);
@@ -1009,10 +1029,13 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     if ((shift == kShiftLegs || shift == kShiftAnim) && g_cfg.cs2Anims && g_animReady && g_rig.ok && static_cast<int>(g_rig.parent.size()) >= n) {
         static Mat34 scratch[kMaxBones];
         Cs2Anim::Apply(m, scratch, n, g_rig.drive, g_rig.parent.data(), g_rig.inSpine.data(), g_drawOrg,
-            shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg, // only the legs turn, so the gun stays in the hands
+            g_onLadder ? g_ladderYaw : shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg, // only the legs turn, so the gun stays in the hands
             g_animPose, g_animState.weight);
     }
-    if (shift == kShiftLegs && (g_cfg.hipBack != 0.0f || g_cfg.crouchHipBack != 0.0f || g_cfg.hipUp != 0.0f)) ApplyHipBack(m, n, yawDeg);
+    // On a ladder only this applies: the pose faces the rungs and the hips lean off them.
+    bool ladder = g_onLadder && g_cfg.cs2Anims && g_animReady && (shift == kShiftLegs || shift == kShiftAnim);
+    if (ladder && shift == kShiftLegs) ApplyHipBack(m, n, g_ladderYaw, g_cfg.ladderBack);
+    if (!ladder && shift == kShiftLegs && (g_cfg.hipBack != 0.0f || g_cfg.crouchHipBack != 0.0f || g_cfg.hipUp != 0.0f)) ApplyHipBack(m, n, yawDeg);
     // Bend the torso back from the bottom of the spine, so the part you can see (the
     // belly, with HideRoots set higher up) leans away from the camera like in CS2.
     if (shift == kShiftLegs && g_cfg.spineTilt != 0.0f && g_rig.ok && g_rig.spine0 >= 0 && g_rig.spine0 < n &&
@@ -1042,7 +1065,7 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         V3 at = Pos(p);
         RotateBone(p, R, at, at);
     }
-    if (shift == kShiftLegs || shift == kShiftShadow) {
+    if (!ladder && (shift == kShiftLegs || shift == kShiftShadow)) {
     float yaw = yawDeg * 3.14159265f / 180.0f;
     float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck + MovingHipOffset() * (1.0f - g_drawDuck) : 0.0f);
     float dx = -std::cos(yaw) * back;
@@ -1072,7 +1095,7 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     }
     }
     // Swing the trailing legs round, after all the camera offsets (which are relative to the view).
-    if (shift == kShiftLegs && g_turnLag != 0.0f && g_rig.pelvis >= 0 && g_rig.pelvis < n) {
+    if (!ladder && shift == kShiftLegs && g_turnLag != 0.0f && g_rig.pelvis >= 0 && g_rig.pelvis < n) {
         float a = -g_turnLag * 3.14159265f / 180.0f, c = std::cos(a), sn = std::sin(a);
         float R[3][3] = { { c, -sn, 0 }, { sn, c, 0 }, { 0, 0, 1 } };
         V3 hips = Pos(m[g_rig.pelvis]);

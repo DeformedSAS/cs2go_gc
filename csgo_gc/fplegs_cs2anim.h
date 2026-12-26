@@ -22,6 +22,7 @@ struct Input {
     float duck;              // 0..1
     bool  onGround;
     float dt;                // seconds since the last call
+    bool  ladder = false;    // climbing: play CS2's ladder cycle
     float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
@@ -30,6 +31,7 @@ struct State {
     float forward = 0, left = 0;  // smoothed velocity
     float phase = 0;              // position in the walk/run cycle, 0..1
     float turnBlend = 0, turnPhase = 0, turnSide = 1;
+    float climbPhase = 0;
     float ground = 1;             // 0 = air pose, 1 = ground pose
     float airTime = 0, airShown = 0, landTime = 10, fallSpeed = 0, landSpeed = 0;
     float lastUp = 0, steady = 0; // time spent off the ground without gravity (ladder, noclip)
@@ -123,6 +125,13 @@ inline Pose Update(State &s, const Input &in)
     s.ground = Saturate(s.ground);
     float wantWeight = s.steady > 0.25f ? 0.0f : 1.0f;
     s.weight += (wantWeight - s.weight) * (1.0f - std::exp(-dt / 0.1f));
+
+    if (in.ladder) { // driven by height climbed, so it holds still when you do and reverses going down
+        s.climbPhase += in.up * dt / kClips[kLadder].stride;
+        s.climbPhase -= std::floor(s.climbPhase);
+        s.airTime = 0; s.fallSpeed = 0; s.steady = 0; s.weight = 1; s.landTime = 10; s.ground = 1;
+        return Sample(kLadder, s.climbPhase, true);
+    }
 
     float duck = Saturate(in.duck);
     float moving = Saturate((speed - 5.0f) / 60.0f);
