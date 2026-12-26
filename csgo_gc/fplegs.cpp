@@ -117,6 +117,7 @@ struct Config {
     bool        cs2Anims  = true;    // play CS2's lower-body animations instead of CS:GO's
     float       back      = -4.0f;   // units to push the body back along body yaw
     float       side      = 1.0f;   // units to move the legs to the right (negative = left)
+    float       moveBack  = 3.0f;    // extra hip push while moving
     float       crouchHipBack = 14.0f; // hip_back when fully crouched
     float       crouchHipDrop = 0.0f;  // 0..1: how much of hip_drop still applies when crouched
     float       down      = 0.0f;   // units to lower the body (negative raises)
@@ -303,6 +304,7 @@ Var cv_back         { "cl_fp_legs_back",              "-4",    "Units to push th
 Var cv_side         { "cl_fp_legs_side",              "1",    "Units to move the legs to the right (negative = left)" };
 Var cv_crouchHipBack { "cl_fp_legs_crouch_hip_back",  "14",   "hip_back used when fully crouched (hip_back is for standing)" };
 Var cv_crouchHipDrop { "cl_fp_legs_crouch_hip_drop",  "0",    "0..1: how much hip_drop still lowers the hips when crouched", 0, 1 };
+Var cv_moveBack     { "cl_fp_legs_move_back",         "3",    "Extra units the hips are pushed back while you move or jump" };
 Var cv_down         { "cl_fp_legs_down",              "0",    "Units to lower the body (negative raises it)" };
 Var cv_crouchBack   { "cl_fp_legs_crouch_back",       "4",    "Extra units the legs are pushed back when fully crouched" };
 Var cv_crouchAlpha  { "cl_fp_legs_crouch_alpha",      "0.35", "Leg opacity when fully crouched (may have no effect: player models are compiled opaque)", 0, 1 };
@@ -328,7 +330,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_moveBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -402,6 +404,7 @@ void SyncConfig(bool force = false) {
     g_cfg.side         = cv_side.Float();
     g_cfg.crouchHipBack = cv_crouchHipBack.Float();
     g_cfg.crouchHipDrop = cv_crouchHipDrop.Float();
+    g_cfg.moveBack     = cv_moveBack.Float();
     g_cfg.down         = cv_down.Float();
     g_cfg.crouchBack   = cv_crouchBack.Float();
     g_cfg.crouchAlpha  = cv_crouchAlpha.Float();
@@ -777,7 +780,9 @@ float MovingHipOffset() {
     float stand = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kIdle].first][0];
     float crouch = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kCrouchIdle].first][0];
     float idle = stand + (crouch - stand) * g_drawDuck;
-    return std::max(0.0f, g_animPose.v[0] - idle) * g_animState.weight;
+    float speed = std::sqrt(g_animState.forward * g_animState.forward + g_animState.left * g_animState.left);
+    float moving = Cs2Anim::Saturate((speed - 5.0f) / 60.0f);
+    return (std::max(0.0f, g_animPose.v[0] - idle) + g_cfg.moveBack * moving) * g_animState.weight;
 }
 
 void ApplyHipBack(Mat34* m, int n, float yawDeg) {
@@ -953,6 +958,18 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         dy -= std::cos(yaw) * g_cfg.side;
     }
     float dz = shift == kShiftLegs ? -g_cfg.down + g_drawZFix : 0.0f;
+    // Jumping/falling: ApplyHipBack fades out (no ground to plant the feet on), so carry the
+    // same offsets as a rigid move, and cancel the hip rise in CS2's jump poses.
+    if (shift == kShiftLegs && g_cfg.cs2Anims && g_animReady) {
+        float air = (1.0f - g_hipBlend) * g_animState.weight;
+        float hipBack = g_cfg.hipBack + (g_cfg.crouchHipBack - g_cfg.hipBack) * g_drawDuck;
+        dx -= std::cos(yaw) * hipBack * air;
+        dy -= std::sin(yaw) * hipBack * air;
+        float idleZ = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kIdle].first][2];
+        float crouchZ = Cs2Anim::kFrames[Cs2Anim::kClips[Cs2Anim::kCrouchIdle].first][2];
+        float rise = std::max(0.0f, g_animPose.v[2] - (idleZ + (crouchZ - idleZ) * g_drawDuck));
+        dz += g_cfg.hipUp * (1.0f - g_drawDuck) * air - rise * (1.0f - g_animState.ground) * g_animState.weight;
+    }
     for (int i = 0; i < n; ++i) {
         m[i].m[0][3] += dx; m[i].m[1][3] += dy; m[i].m[2][3] += dz;
     }
