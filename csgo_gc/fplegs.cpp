@@ -876,6 +876,61 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg) {
         }
     }
 }
+// The visible feet of the last main-view draw, relative to the player's origin.
+Mat34 g_visFoot[2];
+bool  g_visFootValid = false;
+
+void SaveVisibleFeet(const Mat34* m, int n) {
+    g_visFootValid = false;
+    if (!g_rig.ok || g_rig.foot[0] >= n || g_rig.foot[1] >= n) return;
+    for (int sd = 0; sd < 2; ++sd) {
+        g_visFoot[sd] = m[g_rig.foot[sd]];
+        for (int r = 0; r < 3; ++r) g_visFoot[sd].m[r][3] -= g_drawOrg[r];
+    }
+    g_visFootValid = true;
+}
+
+// Shadow: leave the hips, torso and gun where they are and bend the legs so both feet land
+// where the visible ones are (they carry the camera offsets and the trailing turn).
+void MatchShadowFeet(Mat34* m, int n) {
+    if (!g_visFootValid || !g_rig.ok || static_cast<int>(g_rig.tag.size()) < n) return;
+    static Mat34 orig[kMaxBones];
+    std::memcpy(orig, m, sizeof(Mat34) * n);
+    for (int sd = 0; sd < 2; ++sd) {
+        int ti = g_rig.thigh[sd], ci = g_rig.calf[sd], fi = g_rig.foot[sd];
+        if (ti >= n || ci >= n || fi >= n) continue;
+        Mat34 target = g_visFoot[sd];
+        for (int r = 0; r < 3; ++r) target.m[r][3] += g_drawOrg[r];
+        V3 H = Pos(orig[ti]), K = Pos(orig[ci]), A = Pos(orig[fi]), T = Pos(target);
+        float L1 = Len(Sub(K, H)), L2 = Len(Sub(A, K));
+        float dist = Len(Sub(T, H));
+        V3 u = Norm(Sub(T, H));
+        float stretch = std::max(1.0f, std::min(dist / ((L1 + L2) * 0.999f), 1.25f));
+        L1 *= stretch; L2 *= stretch;
+        dist = std::max(1.0f, std::min(dist, (L1 + L2) * 0.999f));
+        V3 A2 = Add(H, Mul(u, dist));
+        float a = (L1 * L1 - L2 * L2 + dist * dist) / (2.0f * dist);
+        float h = std::sqrt(std::max(L1 * L1 - a * a, 0.0f));
+        V3 bend = Sub(K, H); // keep the knee on the side the animation has it
+        bend = Sub(bend, Mul(u, Dot(bend, u)));
+        if (Len(bend) < 1e-3f) bend = Cross(u, Cross(V3{ 1, 0, 0 }, u));
+        V3 K2 = Add(H, Add(Mul(u, a), Mul(Norm(bend), h)));
+        float R1[3][3], R2[3][3];
+        RotBetween(Norm(Sub(K, H)), Norm(Sub(K2, H)), R1);
+        RotBetween(Norm(Sub(A, K)), Norm(Sub(A2, K2)), R2);
+        for (int i = 0; i < n; ++i) {
+            if (g_rig.side[i] != sd) continue;
+            if (g_rig.tag[i] == kTagThigh) { m[i] = orig[i]; RotateBone(m[i], R1, H, H); }
+            else if (g_rig.tag[i] == kTagCalf) { m[i] = orig[i]; RotateBone(m[i], R2, K, K2); }
+            else if (g_rig.tag[i] == kTagFoot) { // foot and toes take the visible foot's pose
+                Mat34 d = Cs2Anim::Delta(target, orig[fi]);
+                m[i] = Cs2Anim::Concat(d, orig[i]);
+                m[i].m[0][3] += A2.x - T.x; m[i].m[1][3] += A2.y - T.y; m[i].m[2][3] += A2.z - T.z;
+            }
+        }
+    }
+}
+
 // shift: 0 = none, 1 = legs (back + down + jitter fix), 2 = shadow (back only)
 enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2, kShiftAnim = 3 }; // Anim: CS2 pose only, for the shadow
 float g_viewFollowYaw = 0.0f; // g_followYaw of the last main-view draw, reused by the shadow
@@ -1025,6 +1080,8 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
                  g_drawOrg[1] + (hips.y - g_drawOrg[1]) * g_cfg.turnPivot, g_drawOrg[2] };
         for (int i = 0; i < n; ++i) RotateBone(m[i], R, o, o);
     }
+    if (shift == kShiftLegs) SaveVisibleFeet(m, n);
+    if (shift == kShiftAnim && g_cfg.cs2Anims) MatchShadowFeet(m, n);
     if (legs && g_diagNoCollapse) return;
     int anchor = plan.anchor < n ? plan.anchor : 0;
     float ax = m[anchor].m[0][3], ay = m[anchor].m[1][3], az = m[anchor].m[2][3] - (&plan == &g_plan ? g_cfg.collapseDown : 0.0f);
