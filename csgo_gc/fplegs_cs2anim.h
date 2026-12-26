@@ -23,6 +23,8 @@ struct Input {
     bool  onGround;
     float dt;                // seconds since the last call
     bool  ladder = false;    // climbing: play CS2's ladder cycle
+    float ladderAngle = 0;   // where the ladder is relative to the view, radians (+ = left)
+    float ladderStride = 64; // height climbed per step cycle
     float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
@@ -127,10 +129,11 @@ inline Pose Update(State &s, const Input &in)
     s.weight += (wantWeight - s.weight) * (1.0f - std::exp(-dt / 0.1f));
 
     if (in.ladder) { // driven by height climbed, so it holds still when you do and reverses going down
-        s.climbPhase += in.up * dt / kClips[kLadder].stride;
+        s.climbPhase += in.up * dt / (in.ladderStride > 1.0f ? in.ladderStride : 1.0f);
         s.climbPhase -= std::floor(s.climbPhase);
         s.airTime = 0; s.fallSpeed = 0; s.steady = 0; s.weight = 1; s.landTime = 10; s.ground = 1;
-        return Sample(kLadder, s.climbPhase, true);
+        float unused; // eight clips, 45 degrees apart
+        return Directional(kLadder, 8, in.ladderAngle, s.climbPhase, unused);
     }
 
     float duck = Saturate(in.duck);
