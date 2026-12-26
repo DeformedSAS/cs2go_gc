@@ -280,6 +280,7 @@ bool WorldModelIsLocal(char* wm) {
 // (AngleVectors at 0x1038D08C fills forward/right/up at 0x15245AD8/AE4/AF0).
 constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
 constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
+uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
 constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
 bool WorldModelIsActiveLocal(char* wm) {
     char* lp = ViewPlayer();
@@ -729,7 +730,6 @@ bool           g_animReady = false;
 float          g_turnLag = 0.0f; // degrees the view is ahead of the legs
 bool           g_onLadder = false;
 float          g_ladderYaw = 0.0f;   // facing the ladder
-uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
 constexpr uintptr_t kOff_MoveType = 0x25C; // m_MoveType; 9 = MOVETYPE_LADDER
 
 bool BuildRig(const char* sh) {
