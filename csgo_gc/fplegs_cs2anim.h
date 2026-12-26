@@ -25,6 +25,7 @@ struct Input {
     bool  ladder = false;    // climbing: play CS2's ladder cycle
     float ladderAngle = 0;   // where the ladder is relative to the view, radians (+ = left)
     float ladderStride = 64; // height climbed per step cycle
+    int   action = 0;        // 0 = none, 1 = planting, 2 = defusing
     float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
@@ -34,6 +35,8 @@ struct State {
     float phase = 0;              // position in the walk/run cycle, 0..1
     float turnBlend = 0, turnPhase = 0, turnSide = 1;
     float climbPhase = 0;
+    int   action = 0;                 // the last action played
+    float actionTime = 0, actionBlend = 0;
     float ground = 1;             // 0 = air pose, 1 = ground pose
     float airTime = 0, airShown = 0, landTime = 10, fallSpeed = 0, landSpeed = 0;
     float lastUp = 0, steady = 0; // time spent off the ground without gravity (ladder, noclip)
@@ -198,6 +201,27 @@ inline Pose Update(State &s, const Input &in)
         Blend(air, fwd.v, moving);
         Blend(air, tuck.v, duck);
         Blend(stand, air.v, 1.0f - s.ground);
+    }
+
+    // planting / defusing, faded in and out over whatever the legs were doing
+    if (in.action != 0) {
+        if (in.action != s.action) { s.action = in.action; s.actionTime = 0; }
+        else s.actionTime += dt;
+        s.actionBlend = Saturate(s.actionBlend + dt / 0.2f);
+    } else {
+        s.actionBlend = Saturate(s.actionBlend - dt / 0.25f);
+        if (s.actionBlend <= 0.0f) s.action = 0;
+    }
+    if (s.actionBlend > 0.0f) {
+        Pose act;
+        if (s.action == 1) {
+            act = Sample(kPlant, s.actionTime / 3.3f, false);
+        } else {
+            act = Sample(kDefuse, s.actionTime / 2.0f, true);
+            Pose low = Sample(kDefuseCrouch, s.actionTime / 2.0f, true);
+            Blend(act, low.v, duck);
+        }
+        Blend(stand, act.v, s.actionBlend);
     }
     return stand;
 }

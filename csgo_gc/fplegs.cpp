@@ -120,6 +120,7 @@ struct Config {
     float       crouchJumpBack = 3.0f; // extra push back in a crouched jump
     float       ladderStride = 64.0f; // height climbed per step cycle
     float       ladderCrouch = 12.0f; // how far the hips drop when crouched on a ladder
+    float       actionBack = 6.0f;   // planting/defusing: legs moved back this far
     float       ladderUp = 6.0f;     // on ladders: hips raised this far
     float       mjDistance = 60.0f;  // how far you can get from your feet
     bool        mj = true;           // easter egg lean
@@ -288,6 +289,7 @@ bool WorldModelIsLocal(char* wm) {
 // (AngleVectors at 0x1038D08C fills forward/right/up at 0x15245AD8/AE4/AF0).
 constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
 constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
+uint32_t       g_offDefusing = 0, g_offProgressBar = 0, g_offGrabbing = 0; // netvars, 0 = not found
 uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
 constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
 bool WorldModelIsActiveLocal(char* wm) {
@@ -322,6 +324,7 @@ Var cv_crouchHipDrop { "cl_fp_legs_crouch_hip_drop",  "0",    "0..1: how much hi
 Var cv_crouchJumpBack { "cl_fp_legs_crouch_jump_back", "3",  "Extra units the legs are pushed back in a crouched jump" };
 Var cv_ladderStride { "cl_fp_legs_ladder_stride",     "64",  "Height climbed per step cycle on ladders (bigger = slower legs)", 16, 256 };
 Var cv_ladderCrouch { "cl_fp_legs_ladder_crouch",     "12",  "How far the hips drop when you crouch on a ladder" };
+Var cv_actionBack   { "cl_fp_legs_action_back",       "6",   "While planting or defusing, units the legs are moved back" };
 Var cv_ladderUp     { "cl_fp_legs_ladder_up",         "6",   "On ladders, units the hips are raised" };
 Var cv_mj           { "cl_fp_legs_mj",                "1",   "Easter egg: hold the key to plant your feet and lean" };
 Var cv_mjDistance   { "cl_fp_legs_mj_distance",       "60",  "How far you can get from your planted feet before they let go (39 = 1 m)", 10, 120 };
@@ -359,7 +362,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_ladderUp, &cv_mj, &cv_mjDistance, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_actionBack, &cv_ladderUp, &cv_mj, &cv_mjDistance, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -438,6 +441,7 @@ void SyncConfig(bool force = false) {
     g_cfg.ladderBack   = cv_ladderBack.Float();
     g_cfg.ladderShift  = cv_ladderShift.Float();
     g_cfg.ladderUp     = cv_ladderUp.Float();
+    g_cfg.actionBack   = cv_actionBack.Float();
     g_cfg.mj           = cv_mj.Bool();
     g_cfg.mjDistance   = cv_mjDistance.Float();
     g_cfg.mjKey        = cv_mjKey.Int();
@@ -640,6 +644,10 @@ void TryResolveSpectateOffsets() {
               FpNetvar::FindProp(rd, table, "m_hObserverTarget", 0, 0, obsTarget);
     uint32_t ladderNormal = 0; // optional: without it, ladder legs face where you look
     if (FpNetvar::FindProp(rd, table, "m_vecLadderNormal", 0, 0, ladderNormal)) g_offLadderNormal = ladderNormal;
+    uint32_t found = 0; // optional: the plant and defuse animations
+    if (FpNetvar::FindProp(rd, table, "m_bIsDefusing", 0, 0, found)) g_offDefusing = found;
+    if (FpNetvar::FindProp(rd, table, "m_iProgressBarDuration", 0, 0, found)) g_offProgressBar = found;
+    if (FpNetvar::FindProp(rd, table, "m_bIsGrabbingHostage", 0, 0, found)) g_offGrabbing = found;
     if (!ok) { giveUp("netvars not found"); return; }
 
     // The offsets this build already uses must come out of the same lookup, otherwise the
@@ -839,7 +847,7 @@ void ApplyHipBack(Mat34* m, int n, float yawDeg, float ladderBack = -1.0f) {
     if (!g_rig.ok || static_cast<int>(g_rig.tag.size()) < n) return;
     float yaw = yawDeg * 3.14159265f / 180.0f;
     bool ladder = ladderBack >= 0.0f;
-    float w = ladder ? 1.0f : g_hipBlend;       // 0 in the air, 1 on the ground
+    float w = ladder ? 1.0f : g_hipBlend * (1.0f - g_animState.actionBlend); // 0 in the air or planting
     if (w <= 0.001f) return;
     V3 fwd = { std::cos(yaw), std::sin(yaw), 0.0f };
     float hipBack = g_cfg.hipBack + (g_cfg.crouchHipBack - g_cfg.hipBack) * g_drawDuck;
@@ -1035,6 +1043,12 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     in.duck = duck;
     in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
     in.dt = dt;
+    // the progress bar runs while planting, defusing or picking up a hostage
+    if (g_offDefusing && *reinterpret_cast<uint8_t*>(ent + g_offDefusing) != 0)
+        in.action = 2;
+    else if (g_offProgressBar && in.onGround && *reinterpret_cast<int*>(ent + g_offProgressBar) > 0
+        && !(g_offGrabbing && *reinterpret_cast<uint8_t*>(ent + g_offGrabbing) != 0))
+        in.action = 1;
     g_onLadder = !in.onGround && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 9;
     in.ladder = g_onLadder;
     g_ladderYaw = yawDeg;
@@ -1161,11 +1175,14 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
     if (!ladder && (shift == kShiftLegs || shift == kShiftShadow)) {
     float yaw = yawDeg * 3.14159265f / 180.0f;
     float back = g_cfg.back + (shift == kShiftLegs ? g_cfg.crouchBack * g_drawDuck + MovingHipOffset() * (1.0f - g_drawDuck) : 0.0f);
+    // planting/defusing: swap the standing offsets for a small push back of their own
+    float act = shift == kShiftLegs && g_cfg.cs2Anims && g_animReady ? g_animState.actionBlend : 0.0f;
+    back += (g_cfg.actionBack - back) * act;
     float dx = -std::cos(yaw) * back;
     float dy = -std::sin(yaw) * back;
     if (shift == kShiftLegs) { // right of yaw is (sin, -cos)
-        dx += std::sin(yaw) * g_cfg.side;
-        dy -= std::cos(yaw) * g_cfg.side;
+        dx += std::sin(yaw) * g_cfg.side * (1.0f - act);
+        dy -= std::cos(yaw) * g_cfg.side * (1.0f - act);
     }
     float dz = shift == kShiftLegs ? -g_cfg.down + g_drawZFix : 0.0f;
     // Jumping/falling: ApplyHipBack fades out (no ground to plant the feet on), so carry the
