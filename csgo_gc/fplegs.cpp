@@ -1722,7 +1722,7 @@ void FpLegsStart() {
     if (HANDLE t = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
-#else // not 32-bit msvc
+#elif !(defined(__linux__) && defined(__x86_64__)) // 64-bit linux: fplegs_linux.cpp
 
 void FpLegsStart() {}
 void FpLegsTick() {}
