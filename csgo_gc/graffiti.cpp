@@ -6,8 +6,7 @@
 
 #include <mbedtls/pk.h>
 #include <mbedtls/md.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/ctr_drbg.h>
+#include <psa/crypto.h>
 
 namespace Graffiti
 {
@@ -80,10 +79,8 @@ static const uint8_t PrivateKeyGC[] = {
     0xA4, 0xFE, 0xAA, 0x65, 0xF3, 0x73, 0x95, 0x97
 };
 
-static bool s_initialized;
+static bool s_initialized = false;
 static mbedtls_pk_context s_privateKey;
-static mbedtls_ctr_drbg_context s_ctrDrbg;
-static mbedtls_entropy_context s_entropy;
 
 void Initialize()
 {
@@ -92,24 +89,24 @@ void Initialize()
         return;
     }
 
-    mbedtls_pk_init(&s_privateKey);
-    mbedtls_entropy_init(&s_entropy);
-    mbedtls_ctr_drbg_init(&s_ctrDrbg);
-
-    if (mbedtls_ctr_drbg_seed(&s_ctrDrbg, mbedtls_entropy_func, &s_entropy, nullptr, 0) != 0)
+    if (psa_crypto_init() != PSA_SUCCESS)
     {
         assert(false);
         return;
     }
 
-    if (mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0, mbedtls_ctr_drbg_random, &s_ctrDrbg) != 0)
+    mbedtls_pk_init(&s_privateKey);
+
+    int ret = mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0);
+
+    if (ret != 0)
     {
         assert(false);
         return;
     }
 
     uint8_t publicKey[sizeof(PublicKeyValve)];
-    int ret = mbedtls_pk_write_pubkey_der(&s_privateKey, publicKey, sizeof(publicKey));
+    ret = mbedtls_pk_write_pubkey_der(&s_privateKey, publicKey, sizeof(publicKey));
     if (ret != sizeof(PublicKeyValve))
     {
         assert(false);
@@ -190,7 +187,7 @@ bool SignMessage(PlayerDecalDigitalSignature &message)
 
     uint8_t signature[128];
     size_t signatureLength;
-    if (mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength, mbedtls_ctr_drbg_random, &s_ctrDrbg) != 0)
+    if (mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength) != 0)
     {
         return false;
     }

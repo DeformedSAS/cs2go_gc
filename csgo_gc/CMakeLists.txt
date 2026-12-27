@@ -94,7 +94,7 @@ protobuf_generate(
 source_group("Protobufs" REGULAR_EXPRESSION "\\.pb\\.(cc|h)$")
 
 target_link_libraries(csgo_gc PRIVATE
-    MbedTLS::mbedcrypto
+    MbedTLS::tfpsacrypto
     protobuf::libprotobuf-lite
     funchook-static
     steam_api
