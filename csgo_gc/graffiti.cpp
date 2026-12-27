@@ -7,6 +7,10 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/md.h>
 #include <psa/crypto.h>
+#include <mbedtls/version.h>
+#if MBEDTLS_VERSION_MAJOR < 4
+#include <mbedtls/psa_util.h> // mbedtls_psa_get_random
+#endif
 
 namespace Graffiti
 {
@@ -97,7 +101,12 @@ void Initialize()
 
     mbedtls_pk_init(&s_privateKey);
 
+#if MBEDTLS_VERSION_MAJOR >= 4
     int ret = mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0);
+#else
+    int ret = mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0,
+        mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE);
+#endif
 
     if (ret != 0)
     {
@@ -187,7 +196,13 @@ bool SignMessage(PlayerDecalDigitalSignature &message)
 
     uint8_t signature[128];
     size_t signatureLength;
-    if (mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength) != 0)
+#if MBEDTLS_VERSION_MAJOR >= 4
+    int result = mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength);
+#else
+    int result = mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength,
+        mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE);
+#endif
+    if (result != 0)
     {
         return false;
     }

@@ -4,6 +4,13 @@ find_package(MbedTLS CONFIG REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
 find_package(libwebsockets CONFIG REQUIRED)
 
+# the crypto library was renamed in Mbed TLS 4.0
+if (TARGET MbedTLS::tfpsacrypto)
+    set(MBEDTLS_CRYPTO_LIB MbedTLS::tfpsacrypto)
+else()
+    set(MBEDTLS_CRYPTO_LIB MbedTLS::mbedcrypto)
+endif()
+
 # funchook and its deps get pulled in via FetchContent
 # FIXME: consider alternatives!!! funchook is no longer
 # maintained, and our hooks won't work reliably on x86_64
@@ -94,7 +101,7 @@ protobuf_generate(
 source_group("Protobufs" REGULAR_EXPRESSION "\\.pb\\.(cc|h)$")
 
 target_link_libraries(csgo_gc PRIVATE
-    MbedTLS::tfpsacrypto
+    ${MBEDTLS_CRYPTO_LIB}
     protobuf::libprotobuf-lite
     funchook-static
     steam_api
