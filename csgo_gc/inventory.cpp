@@ -433,7 +433,13 @@ void Inventory::ReadFromFile()
 
         for (const KeyValue &defaultEquipKey : defaultEquipsKey->Subkeys())
         {
-            uint32_t defIndex = FromString<uint32_t>(defaultEquipKey.Name());
+            // older files used the def index as the block name and have no def_index
+            uint32_t defIndex = defaultEquipKey.GetNumber<uint32_t>("def_index");
+            if (!defIndex)
+            {
+                defIndex = FromString<uint32_t>(defaultEquipKey.Name());
+            }
+
             uint32_t classId = defaultEquipKey.GetNumber<uint32_t>("class_id");
             uint32_t slotId = defaultEquipKey.GetNumber<uint32_t>("slot_id");
             m_defaultEquips.emplace_back(defIndex, classId, slotId);
@@ -477,7 +483,10 @@ void Inventory::WriteToFile() const
 
         for (const DefaultEquip &defaultEquip : m_defaultEquips)
         {
-            write.BeginBlock(std::to_string(defaultEquip.defIndex));
+            // block names must be unique: same-named blocks get merged on load,
+            // which would drop one team's equip of a weapon both teams use
+            write.BeginBlock(std::to_string(defaultEquip.defIndex) + "_" + std::to_string(defaultEquip.classId));
+            write.AddNumber("def_index", defaultEquip.defIndex);
             write.AddNumber("class_id", defaultEquip.classId);
             write.AddNumber("slot_id", defaultEquip.slotId);
             write.EndBlock();
