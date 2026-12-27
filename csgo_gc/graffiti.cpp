@@ -8,9 +8,6 @@
 #include <mbedtls/md.h>
 #include <psa/crypto.h>
 #include <mbedtls/version.h>
-#if MBEDTLS_VERSION_MAJOR < 4
-#include <mbedtls/psa_util.h> // mbedtls_psa_get_random
-#endif
 
 namespace Graffiti
 {
@@ -86,6 +83,15 @@ static const uint8_t PrivateKeyGC[] = {
 static bool s_initialized = false;
 static mbedtls_pk_context s_privateKey;
 
+#if MBEDTLS_VERSION_MAJOR < 4
+// our own RNG callback: mbedtls_psa_get_random is declared without extern "C"
+// in 3.6, so it fails to link from C++
+static int GenerateRandom(void *, unsigned char *output, size_t size)
+{
+    return psa_generate_random(output, size) == PSA_SUCCESS ? 0 : -1;
+}
+#endif
+
 void Initialize()
 {
     if (s_initialized)
@@ -105,7 +111,7 @@ void Initialize()
     int ret = mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0);
 #else
     int ret = mbedtls_pk_parse_key(&s_privateKey, PrivateKeyGC, sizeof(PrivateKeyGC), nullptr, 0,
-        mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE);
+        GenerateRandom, nullptr);
 #endif
 
     if (ret != 0)
@@ -200,7 +206,7 @@ bool SignMessage(PlayerDecalDigitalSignature &message)
     int result = mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength);
 #else
     int result = mbedtls_pk_sign(&s_privateKey, MBEDTLS_MD_SHA1, hash, sizeof(hash), signature, sizeof(signature), &signatureLength,
-        mbedtls_psa_get_random, MBEDTLS_PSA_RANDOM_STATE);
+        GenerateRandom, nullptr);
 #endif
     if (result != 0)
     {
