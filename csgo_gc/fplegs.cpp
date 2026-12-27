@@ -53,6 +53,7 @@ namespace {
 // ---------------------------------------------------------------------------
 constexpr uint32_t kExpectedTimestamp = 0x65272025;
 constexpr uint32_t kExpectedImageSize = 0x05509000;
+constexpr uint32_t kTeamSlotImageSize = 0x0551A000; // same build with the per-team loadout slot patch
 
 constexpr uintptr_t kRva_CSPlayer_RenderableVT = 0x00BFCA8C; // C_CSPlayer, IClientRenderable sub-vtable
 constexpr uintptr_t kRva_ShouldDraw            = 0x003E7E80; // expected original of slot 3
@@ -1619,7 +1620,8 @@ DWORD WINAPI InitThread(LPVOID) {
 
     auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_client);
     auto nt  = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_client + dos->e_lfanew);
-    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp || nt->OptionalHeader.SizeOfImage != kExpectedImageSize) {
+    if (nt->FileHeader.TimeDateStamp != kExpectedTimestamp || (nt->OptionalHeader.SizeOfImage != kExpectedImageSize &&
+         nt->OptionalHeader.SizeOfImage != kTeamSlotImageSize)) {
         Fail("This client.dll is a different build than the one fplegs was made for. Nothing was changed.");
         return 0;
     }
