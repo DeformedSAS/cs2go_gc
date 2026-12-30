@@ -7,12 +7,7 @@
 #include <stdarg.h>
 #include <sys/mman.h>
 
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#include <CoreFoundation/CoreFoundation.h>
-#else
 #include <link.h>
-#endif
 
 namespace Platform
 {
@@ -25,9 +20,6 @@ void Initialize()
     // remove the old log file
     unlink("gc_log.txt");
 
-#if defined(__APPLE__)
-    void *tier0 = dlopen("libtier0.dylib", RTLD_LAZY);
-#else
     // try client first
     void *tier0 = dlopen("libtier0_client.so", RTLD_LAZY);
     if (!tier0)
@@ -35,7 +27,6 @@ void Initialize()
         // try dedicated
         tier0 = dlopen("libtier0.so", RTLD_LAZY);
     }
-#endif
 
     if (tier0)
     {
@@ -85,25 +76,6 @@ void Error(const char *format, ...)
 
     fprintf(stderr, "csgo_gc: %s\n", message);
 
-#if defined(__APPLE__)
-    CFStringRef messageString = CFStringCreateWithCString(kCFAllocatorDefault, message, kCFStringEncodingUTF8);
-
-    CFOptionFlags responseFlags;
-
-    CFUserNotificationDisplayAlert(0, // timeout
-        kCFUserNotificationStopAlertLevel, // docs: "The notification is very serious."
-        nullptr, // iconURL
-        nullptr, // soundURL
-        nullptr, // localizationURL
-        CFSTR("csgo_gc"), // alertHeader
-        messageString, // alertMessage
-        nullptr, // defaultButtonTitle
-        nullptr, // alternateButtonTitle
-        nullptr, // otherButtonTitle
-        &responseFlags); // not used but idk if it can be null
-
-    CFRelease(messageString);
-#else
     // display a message box if we can
     // i don't want to link to sdl2 directly nor do i want it as a build dependency
     void *libSDL2 = dlopen("libSDL2.so", RTLD_LAZY);
@@ -118,7 +90,6 @@ void Error(const char *format, ...)
 
         dlclose(libSDL2);
     }
-#endif
 
     exit(1);
 }
@@ -130,57 +101,6 @@ struct ModuleInfo
     size_t size;
 };
 
-#if defined(__APPLE__)
-static size_t ImageSize64(mach_header_64 *header)
-{
-    size_t size = sizeof(*header) + header->sizeofcmds;
-
-    load_command *loadCommand = (load_command *)(header + 1);
-
-    for (uint32_t i = 0; i < header->ncmds; i++)
-    {
-        if (loadCommand->cmd == LC_SEGMENT_64)
-        {
-            size += ((segment_command_64 *)loadCommand)->vmsize;
-        }
-
-        loadCommand = (load_command *)((uint8_t *)loadCommand + loadCommand->cmdsize);
-    }
-
-    return size;
-}
-
-static bool GetModuleInfo(std::string_view moduleName, ModuleInfo &info)
-{
-    std::string search;
-    search.assign("/"); // so that client won't return results for steamclient for example
-    search.append(moduleName);
-
-    uint32_t imageCount = _dyld_image_count();
-
-    for (uint32_t i = 0; i < imageCount; i++)
-    {
-        const char *fullName = _dyld_get_image_name(i);
-        if (fullName && strstr(fullName, search.c_str()))
-        {
-            // assume 64 bit, don't even check
-            mach_header_64 *header = (mach_header_64 *)_dyld_get_image_header(i);
-            if (!header)
-            {
-                assert(false);
-                return false;
-            }
-
-            info.fullPath = fullName;
-            info.baseAddress = header;
-            info.size = ImageSize64(header);
-            return true;
-        }
-    }
-
-    return false;
-}
-#else
 static bool GetModuleInfo(std::string_view moduleName, ModuleInfo &info)
 {
     // abuse the fullPath field for searching
@@ -204,16 +124,11 @@ static bool GetModuleInfo(std::string_view moduleName, ModuleInfo &info)
 
     return dl_iterate_phdr(callback, &info) ? true : false;
 }
-#endif
 
 bool SteamClientPath(void *buffer, size_t bufferSize)
 {
     ModuleInfo moduleInfo;
-#if defined(__APPLE__)
-    if (!GetModuleInfo("steamclient.dylib", moduleInfo))
-#else
     if (!GetModuleInfo("steamclient.so", moduleInfo))
-#endif
     {
         return false;
     }
@@ -265,16 +180,6 @@ bool PatchGraffitiPublicKey(std::string_view moduleName, const void *original, c
 {
     std::string actualModuleName;
 
-#if defined(__APPLE__)
-    actualModuleName.assign(moduleName);
-    actualModuleName.append(".dylib");
-
-    ModuleInfo moduleInfo;
-    if (!GetModuleInfo(actualModuleName, moduleInfo))
-    {
-        return false;
-    }
-#else
     // try client library first
     actualModuleName.assign(moduleName);
     actualModuleName.append("_client.so");
@@ -291,7 +196,6 @@ bool PatchGraffitiPublicKey(std::string_view moduleName, const void *original, c
             return false;
         }
     }
-#endif
 
     void *address = memmem(moduleInfo.baseAddress, moduleInfo.size, original, size);
     if (!address)
@@ -304,57 +208,6 @@ bool PatchGraffitiPublicKey(std::string_view moduleName, const void *original, c
 }
 
 // FIXME: generalize and use for graffiti public key as well
-#if defined(__APPLE__)
-static bool GetModuleCodeSection(mach_header_64 *header, intptr_t slide, uint8_t **pstart, uint8_t **pend)
-{
-    uint8_t *cmd = (uint8_t *)(header + 1);
-
-    for (uint32_t i = 0; i < header->ncmds; i++)
-    {
-        load_command *lc = (load_command *)cmd;
-        if (lc->cmd == LC_SEGMENT_64)
-        {
-            segment_command_64 *seg = (segment_command_64 *)lc;
-            if (!strcmp(seg->segname, "__TEXT"))
-            {
-                section_64 *sect = (section_64 *)(seg + 1);
-                for (uint32_t j = 0; j < seg->nsects; j++)
-                {
-                    if (!strcmp(sect[j].sectname, "__text"))
-                    {
-                        *pstart = reinterpret_cast<uint8_t *>(sect[j].addr + slide);
-                        *pend = *pstart + sect[j].size;
-                        return true;
-                    }
-                }
-            }
-        }
-
-        cmd += lc->cmdsize;
-    }
-
-    return false;
-}
-
-static bool GetCodeSection(const char *name, uint8_t **pstart, uint8_t **pend)
-{
-    uint32_t imageCount = _dyld_image_count();
-
-    for (uint32_t i = 0; i < imageCount; i++)
-    {
-        const char *fullName = _dyld_get_image_name(i);
-        if (fullName && strstr(fullName, name))
-        {
-            // assume 64 bit, don't even check
-            mach_header_64 *header = (mach_header_64 *)_dyld_get_image_header(i);
-            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-            return GetModuleCodeSection(header, slide, pstart, pend);
-        }
-    }
-
-    return false;
-}
-#else
 static bool GetCodeSection(const char *name, uint8_t **pstart, uint8_t **pend)
 {
     struct SectionInfo
@@ -395,7 +248,6 @@ static bool GetCodeSection(const char *name, uint8_t **pstart, uint8_t **pend)
 
     return false;
 }
-#endif
 
 static uint8_t *FindUint32FromCode(uint8_t *start, uint8_t *end, uint32_t value)
 {
@@ -409,15 +261,11 @@ bool PatchServerBrowserAppId(uint32_t appId)
 {
     uint8_t *codeStart, *codeEnd;
 
-#if defined(__APPLE__)
-    bool success = GetCodeSection("serverbrowser.dylib", &codeStart, &codeEnd);
-#else
     bool success = GetCodeSection("serverbrowser_client.so", &codeStart, &codeEnd);
     if (!success)
     {
         success = GetCodeSection("serverbrowser.so", &codeStart, &codeEnd);
     }
-#endif
 
     if (!success)
     {

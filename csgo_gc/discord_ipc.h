@@ -1,7 +1,7 @@
 #pragma once
 
 // minimal discord rich presence client. talks to the local discord client
-// over its ipc pipe (windows) or unix socket (linux/macos), no sdk needed.
+// over its ipc pipe (windows) or unix socket (linux), no sdk needed.
 //
 // not thread safe, use from a single thread
 

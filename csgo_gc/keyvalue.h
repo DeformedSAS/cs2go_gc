@@ -34,16 +34,6 @@ inline bool FromString(std::string_view string, T &value)
     return true;
 }
 
-#if defined(__APPLE__)
-// can't do from_chars with floats on macos...
-template<>
-inline float FromString(std::string_view string)
-{
-    std::string temp{ string }; // should fit the short string buffer
-    return strtof(temp.c_str(), nullptr);
-}
-#endif
-
 template<>
 inline bool FromString(std::string_view string)
 {

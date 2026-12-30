@@ -13,8 +13,7 @@ endif()
 
 # funchook and its deps get pulled in via FetchContent
 # FIXME: consider alternatives!!! funchook is no longer
-# maintained, and our hooks won't work reliably on x86_64
-# macOS when using it
+# maintained
 include(FetchContent)
 set(FETCHCONTENT_QUIET FALSE)
 
@@ -106,11 +105,6 @@ target_link_libraries(csgo_gc PRIVATE
     funchook-static
     steam_api
     websockets)
-
-# apple message box
-if (APPLE)
-    target_link_libraries(csgo_gc PRIVATE "-framework Foundation")
-endif()
 
 # discord rpc / gsi listener use plain winsock
 if(WIN32)

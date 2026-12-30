@@ -28,11 +28,7 @@ enum : uint32_t
 constexpr uint32_t MaxPayloadSize = 64 * 1024;
 
 #if !defined(_WIN32)
-#if defined(MSG_NOSIGNAL)
 constexpr int SendFlags = MSG_NOSIGNAL;
-#else
-constexpr int SendFlags = 0; // macos uses SO_NOSIGPIPE instead
-#endif
 #endif
 
 static uint32_t CurrentProcessId()
@@ -389,10 +385,6 @@ bool DiscordIpc::OpenTransport()
             continue;
         }
 
-#if defined(SO_NOSIGPIPE)
-        int one = 1;
-        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
 
         if (connect(sock, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0)
         {

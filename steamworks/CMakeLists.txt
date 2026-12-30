@@ -6,9 +6,7 @@ set(SDK_DIR ${CMAKE_CURRENT_LIST_DIR}/sdk)
 
 target_include_directories(steam_api INTERFACE ${SDK_DIR}/public)
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-	set(STEAM_API_LIB "\"libsteam_api.dylib\"")
-elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	set(STEAM_API_LIB "\"libsteam_api.so\"")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows")
 	if (IS_32BIT)

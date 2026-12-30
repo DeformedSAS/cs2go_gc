@@ -26,6 +26,7 @@ struct Input {
     float ladderAngle = 0;   // where the ladder is relative to the view, radians (+ = left)
     float ladderStride = 64; // height climbed per step cycle
     int   action = 0;        // 0 = none, 1 = planting, 2 = defusing
+    bool  noclip = false;    // flying: leave CS:GO's own legs
     float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
@@ -39,7 +40,6 @@ struct State {
     float actionTime = 0, actionBlend = 0;
     float ground = 1;             // 0 = air pose, 1 = ground pose
     float airTime = 0, airShown = 0, landTime = 10, fallSpeed = 0, landSpeed = 0;
-    float lastUp = 0, steady = 0; // time spent off the ground without gravity (ladder, noclip)
     float weight = 1;             // 0 = leave CS:GO's own legs
 };
 
@@ -115,26 +115,25 @@ inline Pose Update(State &s, const Input &in)
     if (in.onGround) {
         if (s.airTime > 0.15f) { s.landTime = 0; s.landSpeed = s.fallSpeed; }
         else s.landTime += dt;
-        s.airTime = 0; s.fallSpeed = 0; s.steady = 0;
+        s.airTime = 0; s.fallSpeed = 0;
     } else {
         s.airTime += dt;
         s.airShown = s.airTime; // kept after touchdown, while the air pose fades out
         s.landTime = 10;
         if (-in.up > s.fallSpeed) s.fallSpeed = -in.up;
-        // gravity changes the vertical speed by 800 u/s^2; ladders and noclip don't
-        if (dt > 0.001f) s.steady = std::fabs(in.up - s.lastUp) / dt < 200.0f ? s.steady + dt : 0.0f;
     }
-    if (dt > 0.001f) s.lastUp = in.up;
     float step = dt / 0.1f;
     s.ground += (in.onGround ? 1.0f : -1.0f) * step;
     s.ground = Saturate(s.ground);
-    float wantWeight = s.steady > 0.25f ? 0.0f : 1.0f;
+    // Only noclip. Guessing from vertical acceleration also caught parachutes and water,
+    // where the weight flickered and half-blended bone matrices broke the legs.
+    float wantWeight = in.noclip ? 0.0f : 1.0f;
     s.weight += (wantWeight - s.weight) * (1.0f - std::exp(-dt / 0.1f));
 
     if (in.ladder) { // driven by height climbed, so it holds still when you do and reverses going down
         s.climbPhase += in.up * dt / (in.ladderStride > 1.0f ? in.ladderStride : 1.0f);
         s.climbPhase -= std::floor(s.climbPhase);
-        s.airTime = 0; s.fallSpeed = 0; s.steady = 0; s.weight = 1; s.landTime = 10; s.ground = 1;
+        s.airTime = 0; s.fallSpeed = 0; s.weight = 1; s.landTime = 10; s.ground = 1;
         float unused; // eight clips, 45 degrees apart
         return Directional(kLadder, 8, in.ladderAngle, s.climbPhase, unused);
     }

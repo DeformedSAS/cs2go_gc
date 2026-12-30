@@ -45,7 +45,7 @@ body:
     attributes:
       label: "Environment"
       description: "Operating system and architecture."
-      placeholder: "e.g. Void Linux, Windows 11, macOS 26 (x64)"
+      placeholder: "e.g. Void Linux, Windows 11 (x64)"
     validations:
       required: true
 

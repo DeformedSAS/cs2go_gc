@@ -1,7 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "macOS deployment target")
-
 project(csgo_gc)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -13,15 +11,7 @@ endif()
 # shouldn't need this
 set(CMAKE_SKIP_RPATH TRUE)
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    if (IS_32BIT)
-        set(GC_LIB_DIR ".")
-        set(GC_EXE_SUFFIX "_osx")
-    else()
-        set(GC_LIB_DIR "osx64")
-        set(GC_EXE_SUFFIX "_osx64")
-    endif()
-elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if (IS_32BIT)
         set(GC_LIB_DIR ".")
         set(GC_EXE_SUFFIX "_linux")
@@ -52,9 +42,7 @@ if (MSVC)
 else()
     add_compile_options(-fpic -fvisibility=hidden)
 
-    if (NOT APPLE)
-        add_link_options(-Wl,--no-undefined -z noexecstack)
-    endif()
+    add_link_options(-Wl,--no-undefined -z noexecstack)
 
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_link_options(-static-libstdc++ -static-libgcc)

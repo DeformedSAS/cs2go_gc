@@ -13,7 +13,7 @@ In Valve games, the Game Coordinator (GC) is a backend service most notably resp
 - Live inventory editing via a WebSocket server
 - Discord Rich Presence (lobby, map, mode, score)
 - [Multi-version support](docs/versions.md) (experimental)
-- Full Windows, Linux and macOS support
+- Full Windows and Linux support
 - Works without full Steam API emulation
 
 Missing inventory features (trade ups, souvenirs, StatTrak swaps, etc.) are planned. Operation-related features are not currently planned. Matchmaking is not planned, as a proper implementation would require a centralized server, which this project intentionally avoids.
@@ -45,7 +45,6 @@ Redirects are logged as `Redirected '...' to '...'` (see `log_output` in config.
 - Back up your existing launcher executables as they'll be overwritten (i.e. csgo.exe, srcds.exe, csgo_linux64, etc.)
 - Extract the contents of the downloaded archive to your game directory, replace the executables when prompted
 - Launch the game. If you get the annoying VAC message box, launch the game with the -steam argument
-- macOS users: The release binaries are not notarized, so if you're using them, you'll have to deal with that somehow
 
 ## Discord Rich Presence
 

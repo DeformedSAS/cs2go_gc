@@ -292,6 +292,7 @@ bool WorldModelIsLocal(char* wm) {
 constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
 constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
 uint32_t       g_offDefusing = 0, g_offProgressBar = 0, g_offGrabbing = 0; // netvars, 0 = not found
+uint32_t       g_offStartedArming = 0; // CC4::m_bStartedArming, 0 = not found
 uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
 constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
 bool WorldModelIsActiveLocal(char* wm) {
@@ -650,6 +651,8 @@ void TryResolveSpectateOffsets() {
     if (FpNetvar::FindProp(rd, table, "m_bIsDefusing", 0, 0, found)) g_offDefusing = found;
     if (FpNetvar::FindProp(rd, table, "m_iProgressBarDuration", 0, 0, found)) g_offProgressBar = found;
     if (FpNetvar::FindProp(rd, table, "m_bIsGrabbingHostage", 0, 0, found)) g_offGrabbing = found;
+    uint32_t c4Table = FpNetvar::FindClassTable(rd, SafeGetAllClasses(vclient), "CC4");
+    if (c4Table && FpNetvar::FindProp(rd, c4Table, "m_bStartedArming", 0, 0, found)) g_offStartedArming = found;
     if (!ok) { giveUp("netvars not found"); return; }
 
     // The offsets this build already uses must come out of the same lookup, otherwise the
@@ -1013,6 +1016,20 @@ void ApplySmoothCriminal(Mat34* m, int n) {
 // shift: 0 = none, 1 = legs (back + down + jitter fix), 2 = shadow (back only)
 enum { kShiftNone = 0, kShiftLegs = 1, kShiftShadow = 2, kShiftAnim = 3 }; // Anim: CS2 pose only, for the shadow
 float g_viewFollowYaw = 0.0f; // g_followYaw of the last main-view draw, reused by the shadow
+// Is the player arming the C4? A normal plant sets no progress bar, only this weapon flag.
+// The class is checked first: on any other weapon the offset means something else.
+bool IsArmingC4(char* ent) {
+    if (!g_offStartedArming) return false;
+    char* weapon = EntFromHandle(*reinterpret_cast<uint32_t*>(ent + kOff_ActiveWeaponHandle));
+    if (!weapon) return false;
+    void* net = weapon + 8; // IClientNetworkable, slot 2 = GetClientClass
+    auto getClass = reinterpret_cast<char*(__thiscall*)(void*)>((*reinterpret_cast<uintptr_t**>(net))[2]);
+    char* cc = getClass(net);
+    if (!cc) return false;
+    const char* name = *reinterpret_cast<const char**>(cc + 8); // ClientClass::m_pNetworkName
+    return name && std::strcmp(name, "CC4") == 0 && *reinterpret_cast<uint8_t*>(weapon + g_offStartedArming) != 0;
+}
+
 // Advance the CS2 animation from how the player moved since the last frame. Velocity comes
 // from the (interpolated) render origin, so it also works for spectated players.
 void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
@@ -1048,10 +1065,13 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     // the progress bar runs while planting, defusing or picking up a hostage
     if (g_offDefusing && *reinterpret_cast<uint8_t*>(ent + g_offDefusing) != 0)
         in.action = 2;
+    else if (in.onGround && IsArmingC4(ent))
+        in.action = 1;
     else if (g_offProgressBar && in.onGround && *reinterpret_cast<int*>(ent + g_offProgressBar) > 0
         && !(g_offGrabbing && *reinterpret_cast<uint8_t*>(ent + g_offGrabbing) != 0))
         in.action = 1;
     g_onLadder = !in.onGround && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 9;
+    in.noclip = *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 8;
     in.ladder = g_onLadder;
     g_ladderYaw = yawDeg;
     if (g_onLadder && g_offLadderNormal) { // the normal points from the ladder towards you
@@ -1069,7 +1089,9 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     if (std::fabs(lag) > g_cfg.turnStart) stepping = true;
     in.turn = 0.0f;
     float frame = std::min(dt, 0.1f);
-    if (busy) {
+    if (in.action != 0) {
+        stepping = false; // planting/defusing: the legs stay facing the bomb while you look around
+    } else if (busy) {
         lag *= std::exp(-frame / 0.08f);
         stepping = false;
     } else if (stepping && frame > 0.0f) {
@@ -1078,7 +1100,7 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
         in.turn = step / frame;
         if (std::fabs(lag) < 0.5f) stepping = false;
     }
-    lag = std::max(-g_cfg.turnLimit, std::min(g_cfg.turnLimit, lag));
+    if (in.action == 0) lag = std::max(-g_cfg.turnLimit, std::min(g_cfg.turnLimit, lag));
     legYaw = yawDeg - lag;
     g_turnLag = lag;
 
@@ -1284,6 +1306,9 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
     SyncConfig();
     if (!g_mainThread) g_mainThread = GetCurrentThreadId(); // view rendering runs on the main thread
 
+    // ShouldDraw may not have run yet since you died, so don't trust the flag it left.
+    if (!IsAlive(ent)) g_fpActive = false;
+
     // C_CSPlayer::DrawModel only draws if bit 0 of entity+0x274 is set (set by the
     // game's visibility update). Force it for the local player while legs are active.
     uint32_t* visFlags = reinterpret_cast<uint32_t*>(ent + 0x274);
@@ -1418,7 +1443,9 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
         // Always put the real bones back. If the game rebuilt some during the draw, it
         // built them from our edited ones, so they can't be trusted.
         if (std::memcmp(cache, edited, sizeof(Mat34) * n) != 0) ++c_rebuiltInDraw;
-        std::memcpy(cache, saved, sizeof(Mat34) * n);
+        // if the draw replaced the bone array, the old pointer may be freed memory
+        if (*reinterpret_cast<Mat34**>(ent + kOff_BoneArray) == cache)
+            std::memcpy(cache, saved, sizeof(Mat34) * n);
     }
     if (forceVis) *visFlags = (*visFlags & ~1u) | (savedVis & 1);
     if (r) ++c_dmDrew;

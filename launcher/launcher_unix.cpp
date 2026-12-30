@@ -4,10 +4,6 @@
 #include <stdlib.h>
 #include <dlfcn.h>
 
-#if defined(__APPLE__)
-#include <CoreFoundation/CoreFoundation.h>
-#endif
-
 #if defined(DEDICATED)
 #define LAUNCHER_LIB "dedicated"
 #define SYMBOL_NAME "DedicatedMain"
@@ -32,27 +28,7 @@ static void ErrorMessageBox(const char *format, ...)
 
     fprintf(stderr, "csgo_gc: %s\n", message);
 
-#if defined(__APPLE__)
-    CFStringRef messageString = CFStringCreateWithCString(kCFAllocatorDefault, message, kCFStringEncodingUTF8);
-
-    CFOptionFlags responseFlags;
-
-    CFUserNotificationDisplayAlert(0, // timeout
-        kCFUserNotificationStopAlertLevel, // docs: "The notification is very serious."
-        nullptr, // iconURL
-        nullptr, // soundURL
-        nullptr, // localizationURL
-        CFSTR("csgo_gc"), // alertHeader
-        messageString, // alertMessage
-        nullptr, // defaultButtonTitle
-        nullptr, // alternateButtonTitle
-        nullptr, // otherButtonTitle
-        &responseFlags); // not used but idk if it can be null
-
-    CFRelease(messageString);
-#else
     fprintf(stderr, "csgo_gc: %s\n", message);
-#endif
 }
 
 static void *LoadModuleAndFindSymbol(const char *modulePath, const char *symbol)

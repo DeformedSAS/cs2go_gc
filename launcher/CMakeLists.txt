@@ -15,11 +15,6 @@ function(launcher_target NAME DEDICATED)
         target_link_options(${NAME} PRIVATE /LARGEADDRESSAWARE /STACK:1572864)
     endif()
     
-    # apple message box
-    if (APPLE)
-        target_link_libraries(${NAME} PRIVATE "-framework Foundation")
-    endif()
-
     # try to get the linux client to use tcmalloc
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT IS_32BIT)
         add_library(tcmalloc_stub SHARED EXCLUDE_FROM_ALL tcmalloc_stub.cpp)
@@ -54,6 +49,6 @@ endfunction()
 
 launcher_target(cs2go OFF)
 
-if (WIN32 OR (IS_32BIT AND NOT APPLE))
+if (WIN32 OR IS_32BIT)
     launcher_target(cs2go_srcds ON)
 endif()
