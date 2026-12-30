@@ -1085,13 +1085,12 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     // for large ones; moving or in the air they catch up straight away.
     float lag = std::remainder(yawDeg - legYaw, 360.0f);
     if (!g_animState.init || g_cfg.turnLimit <= 0.0f) { lag = 0.0f; stepping = false; }
-    bool busy = !in.onGround || in.forward * in.forward + in.left * in.left > 20.0f * 20.0f;
+    // planting/defusing counts as busy too: the legs follow the view, so the waist stays hidden
+    bool busy = in.action != 0 || !in.onGround || in.forward * in.forward + in.left * in.left > 20.0f * 20.0f;
     if (std::fabs(lag) > g_cfg.turnStart) stepping = true;
     in.turn = 0.0f;
     float frame = std::min(dt, 0.1f);
-    if (in.action != 0) {
-        stepping = false; // planting/defusing: the legs stay facing the bomb while you look around
-    } else if (busy) {
+    if (busy) {
         lag *= std::exp(-frame / 0.08f);
         stepping = false;
     } else if (stepping && frame > 0.0f) {
@@ -1100,7 +1099,7 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
         in.turn = step / frame;
         if (std::fabs(lag) < 0.5f) stepping = false;
     }
-    if (in.action == 0) lag = std::max(-g_cfg.turnLimit, std::min(g_cfg.turnLimit, lag));
+    lag = std::max(-g_cfg.turnLimit, std::min(g_cfg.turnLimit, lag));
     legYaw = yawDeg - lag;
     g_turnLag = lag;
 
