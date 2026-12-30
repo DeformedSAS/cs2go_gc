@@ -26,7 +26,6 @@ struct Input {
     float ladderAngle = 0;   // where the ladder is relative to the view, radians (+ = left)
     float ladderStride = 64; // height climbed per step cycle
     int   action = 0;        // 0 = none, 1 = planting, 2 = defusing
-    bool  noclip = false;    // flying: leave CS:GO's own legs
     float turn = 0;          // how fast the legs are stepping round on the spot, deg/s (+ = left)
 };
 
@@ -125,10 +124,9 @@ inline Pose Update(State &s, const Input &in)
     float step = dt / 0.1f;
     s.ground += (in.onGround ? 1.0f : -1.0f) * step;
     s.ground = Saturate(s.ground);
-    // Only noclip. Guessing from vertical acceleration also caught parachutes and water,
-    // where the weight flickered and half-blended bone matrices broke the legs.
-    float wantWeight = in.noclip ? 0.0f : 1.0f;
-    s.weight += (wantWeight - s.weight) * (1.0f - std::exp(-dt / 0.1f));
+    // Always the CS2 pose. Handing noclip back to CS:GO's legs broke them, and guessing
+    // from vertical acceleration also caught parachutes and water.
+    s.weight = 1.0f;
 
     if (in.ladder) { // driven by height climbed, so it holds still when you do and reverses going down
         s.climbPhase += in.up * dt / (in.ladderStride > 1.0f ? in.ladderStride : 1.0f);

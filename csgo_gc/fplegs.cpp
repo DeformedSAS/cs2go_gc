@@ -1071,7 +1071,8 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
         && !(g_offGrabbing && *reinterpret_cast<uint8_t*>(ent + g_offGrabbing) != 0))
         in.action = 1;
     g_onLadder = !in.onGround && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 9;
-    in.noclip = *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 8;
+    // noclip can keep FL_ONGROUND set; flying always uses the airborne pose
+    if (*reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 8) in.onGround = false;
     in.ladder = g_onLadder;
     g_ladderYaw = yawDeg;
     if (g_onLadder && g_offLadderNormal) { // the normal points from the ladder towards you
@@ -1408,6 +1409,7 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
             float dt = bt.QuadPart ? float(now.QuadPart - bt.QuadPart) / float(bf.QuadPart) : 1.0f;
             bt = now;
             bool onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
+            if (*reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 8) onGround = false; // noclip
             float k = std::min(1.0f, dt / 0.12f);
             g_hipBlend += ((onGround ? 1.0f : 0.0f) - g_hipBlend) * k;
         }
