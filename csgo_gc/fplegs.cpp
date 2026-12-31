@@ -23,6 +23,7 @@
 
 #include "config.h"
 #include "fplegs_cs2anim.h"
+#include "fplegs_wallclip.h"
 #include <fstream>
 #include "fplegs_cvar.h"
 #include "fplegs_netvar.h"
@@ -117,6 +118,8 @@ struct Mat34 { float m[3][4]; };
 struct Config {
     bool        enabled   = true;
     bool        cs2Anims  = true;    // play CS2's lower-body animations instead of CS:GO's
+    bool        parachute = true;    // CS2's parachute animations
+    bool        wallClip  = true;    // keep the legs out of walls, like CS2
     float       back      = -4.0f;   // units to push the body back along body yaw
     float       side      = 1.0f;   // units to move the legs to the right (negative = left)
     float       crouchJumpBack = 3.0f; // extra push back in a crouched jump
@@ -320,6 +323,8 @@ using FpCvar::Var;
 //                          name                            default   help                                                             min   max
 Var cv_enable       { "cl_fp_legs_enable",            "1",    "1 = show your legs in first person, 0 = off (bind a key with: toggle cl_fp_legs_enable)", 0, 1 };
 Var cv_cs2Anims     { "cl_fp_legs_cs2_anims",         "1",    "1 = legs play CS2's walk/run/crouch/jump/land animations, 0 = CS:GO's own", 0, 1 };
+Var cv_parachute    { "cl_fp_legs_parachute",         "1",    "1 = play CS2's parachute animations while gliding", 0, 1 };
+Var cv_wallClip     { "cl_fp_legs_wall_clip",         "1",    "1 = keep the legs from poking into walls, like CS2", 0, 1 };
 Var cv_back         { "cl_fp_legs_back",              "-4",    "Units to push the body back so the camera isn't inside the torso (try 0-8)" };
 Var cv_side         { "cl_fp_legs_side",              "1",    "Units to move the legs to the right (negative = left)" };
 Var cv_crouchHipBack { "cl_fp_legs_crouch_hip_back",  "14",   "hip_back used when fully crouched (hip_back is for standing)" };
@@ -365,7 +370,7 @@ Var cv_diagNoCollapse { "cl_fp_legs_diag_no_collapse", "0",   "Diagnostic: 1 = d
 Var cv_diagNoMove   { "cl_fp_legs_diag_no_move",      "0",    "Diagnostic: 1 = don't move the body (back/hip_back/tilts)", 0, 1 };
 
 Var* const g_vars[] = {
-    &cv_enable, &cv_cs2Anims, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_actionBack, &cv_ladderUp, &cv_mj, &cv_mjDistance, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
+    &cv_enable, &cv_cs2Anims, &cv_parachute, &cv_wallClip, &cv_back, &cv_side, &cv_ladderStride, &cv_ladderCrouch, &cv_ladderBack, &cv_ladderShift, &cv_actionBack, &cv_ladderUp, &cv_mj, &cv_mjDistance, &cv_mjKey, &cv_mjAngle, &cv_turnLimit, &cv_turnStart, &cv_turnSpeed, &cv_turnPivot, &cv_moveBack, &cv_crouchJumpBack, &cv_crouchHipBack, &cv_crouchHipDrop, &cv_down, &cv_crouchBack, &cv_crouchAlpha, &cv_heightSmooth, &cv_hipBack, &cv_hipUp,
     &cv_hipDrop, &cv_pelvisTilt, &cv_spineTilt, &cv_bodyFollow, &cv_strict, &cv_hideRoots, &cv_collapseTo,
     &cv_collapseDown, &cv_shadowMode, &cv_shadowHide, &cv_shadowGun, &cv_spectate, &cv_debug3p, &cv_debug, &cv_diagBones,
     &cv_diagNoCollapse, &cv_diagNoMove,
@@ -435,6 +440,8 @@ void SyncConfig(bool force = false) {
     g_cfg.enabled      = cv_enable.Bool();
     g_enabled          = g_cfg.enabled;
     g_cfg.cs2Anims     = cv_cs2Anims.Bool();
+    g_cfg.parachute    = cv_parachute.Bool();
+    g_cfg.wallClip     = cv_wallClip.Bool();
     g_cfg.back         = cv_back.Float();
     g_cfg.side         = cv_side.Float();
     g_cfg.crouchHipBack = cv_crouchHipBack.Float();
@@ -758,6 +765,7 @@ struct LegRig {
     std::vector<uint8_t> tag, side;
     std::vector<int> parent;
     int drive[Cs2Anim::kNumDriven];
+    std::vector<int> upper; // kUpperNames index per bone, or -1
     bool ok = false;
 } g_rig;
 
@@ -778,6 +786,7 @@ bool BuildRig(const char* sh) {
     if (num <= 0 || num > kMaxBones || idx <= 0) return false;
     g_rig.tag.assign(num, kTagBody); g_rig.side.assign(num, 0); g_rig.inSpine.assign(num, 0);
     g_rig.parent.assign(num, -1);
+    g_rig.upper.assign(num, -1);
     for (int &d : g_rig.drive) d = -1;
     static const char* names[3][2] = { { "leg_upper_L", "leg_upper_R" }, { "leg_lower_L", "leg_lower_R" }, { "ankle_L", "ankle_R" } };
     for (int i = 0; i < num; ++i) {
@@ -787,6 +796,8 @@ bool BuildRig(const char* sh) {
         g_rig.parent[i] = parent;
         for (int d = 0; d < Cs2Anim::kNumDriven; ++d)
             if (_stricmp(name, Cs2Anim::kBoneNames[d]) == 0) g_rig.drive[d] = i;
+        for (int u = 0; u < Cs2Anim::kNumUpper; ++u)
+            if (_stricmp(name, Cs2Anim::kUpperNames[u]) == 0) g_rig.upper[i] = u;
         if (parent >= 0 && parent < i) { g_rig.tag[i] = g_rig.tag[parent]; g_rig.side[i] = g_rig.side[parent]; }
         if (_stricmp(name, "pelvis") == 0) g_rig.pelvis = i;
         if (parent >= 0 && parent < i) g_rig.inSpine[i] = g_rig.inSpine[parent];
@@ -1060,6 +1071,7 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     in.left = -v[0] * s + v[1] * c;
     in.up = v[2];
     in.duck = duck;
+    in.parachute = g_cfg.parachute && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 2; // MOVETYPE_WALK
     in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
     in.dt = dt;
     // the progress bar runs while planting, defusing or picking up a hostage
@@ -1135,6 +1147,84 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     g_animReady = true;
 }
 
+// ---------------------------------------------------------------------------
+// Wall probes (engine trace). Main thread only.
+// ---------------------------------------------------------------------------
+WallClip::Plane g_wallPlanes[WallClip::kMaxPlanes];
+int             g_wallCount = 0;
+
+// Layouts of the engine's Ray_t and trace filter.
+struct alignas(16) TraceRay_t {
+    float       start[4], delta[4], startOffset[4], extents[4];
+    const void* worldAxis;
+    bool        isRay, isSwept;
+};
+// Players are not walls (that includes you).
+class NoPlayersFilter {
+public:
+    virtual bool ShouldHitEntity(void* ent, int) {
+        for (int i = 1; i <= 64; ++i) // entity 0 is the world
+            if (*reinterpret_cast<void**>(g_client + kRva_EntityTable + i * 16) == ent) return false;
+        return true;
+    }
+    virtual int GetTraceType() const { return 0; } // TRACE_EVERYTHING
+};
+
+// EngineTraceClient004, TraceRay is slot 5. No C++ objects in here (__try).
+bool SafeTrace(void* trace, const TraceRay_t* ray, unsigned mask, NoPlayersFilter* filter, uint8_t* result) {
+    __try {
+        using Fn = void(__thiscall*)(void*, const TraceRay_t*, unsigned, NoPlayersFilter*, void*);
+        reinterpret_cast<Fn>((*reinterpret_cast<void***>(trace))[5])(trace, ray, mask, filter, result);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void* EngineTrace() {
+    static void* s_trace = nullptr;
+    static bool  s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        using CreateInterface_t = void*(*)(const char*, int*);
+        HMODULE engine = GetModuleHandleA("engine.dll");
+        auto create = engine ? reinterpret_cast<CreateInterface_t>(GetProcAddress(engine, "CreateInterface")) : nullptr;
+        s_trace = create ? create("EngineTraceClient004", nullptr) : nullptr;
+        if (!s_trace) Log("[fplegs] engine trace not found, wall clipping is off.\n");
+    }
+    return s_trace;
+}
+
+// Find the walls in front of the player. yawDeg is the way the legs face.
+void UpdateWalls(char* ent, float yawDeg) {
+    g_wallCount = 0;
+    uint8_t moveType = *reinterpret_cast<uint8_t*>(ent + kOff_MoveType);
+    if (!g_cfg.wallClip || moveType == 8 || g_onLadder) return; // noclip, ladder
+    void* trace = EngineTrace();
+    if (!trace) return;
+
+    constexpr unsigned kMaskSolidBrushOnly = 0x400B; // world, doors, glass, grates; no players
+    constexpr float    kProbeHeight = 20.0f;         // above the 18 unit step height, so stairs don't count
+    static const float kAngles[WallClip::kMaxPlanes] = { 0.0f, -50.0f, 50.0f };
+    static NoPlayersFilter filter;
+
+    for (int i = 0; i < WallClip::kMaxPlanes; ++i) {
+        float a = (yawDeg + kAngles[i]) * 3.14159265f / 180.0f;
+        float dx = std::cos(a), dy = std::sin(a);
+        TraceRay_t ray{};
+        ray.start[0] = g_drawOrg[0]; ray.start[1] = g_drawOrg[1]; ray.start[2] = g_drawOrg[2] + kProbeHeight;
+        ray.delta[0] = dx * WallClip::kReach; ray.delta[1] = dy * WallClip::kReach;
+        ray.isRay = true; ray.isSwept = true;
+        alignas(16) uint8_t result[256] = {};          // trace_t is under 100 bytes
+        if (!SafeTrace(trace, &ray, kMaskSolidBrushOnly, &filter, result)) return;
+        float normal[3], fraction;
+        std::memcpy(normal, result + 24, sizeof(normal));   // plane.normal
+        std::memcpy(&fraction, result + 44, sizeof(fraction));
+        if (result[54] || result[55]) continue;             // allsolid / startsolid
+        WallClip::Plane plane;
+        if (WallClip::FromHit(g_drawOrg[0], g_drawOrg[1], dx, dy, fraction, normal, plane))
+            g_wallPlanes[g_wallCount++] = plane;
+    }
+}
+
 void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) {
     if (plan.numBones == 0) return;
     if (n > plan.numBones) n = plan.numBones;
@@ -1155,6 +1245,8 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
         Cs2Anim::Apply(m, scratch, n, g_rig.drive, g_rig.parent.data(), g_rig.inSpine.data(), g_drawOrg,
             shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg, // only the legs turn, so the gun stays in the hands
             g_animPose, g_animState.weight);
+        Cs2Anim::ApplyChuteUpper(m, scratch, n, g_rig.upper.data(), g_rig.parent.data(),
+            shift == kShiftAnim ? yawDeg + g_viewFollowYaw : yawDeg, g_animState);
     }
     // On a ladder only this applies: CS2's ladder pose for this view angle, hips pushed back.
     bool ladder = g_onLadder && g_cfg.cs2Anims && g_animReady && (shift == kShiftLegs || shift == kShiftAnim);
@@ -1237,6 +1329,8 @@ void ApplyEdits(Mat34* m, int n, float yawDeg, const BonePlan& plan, int shift) 
                  g_drawOrg[1] + (hips.y - g_drawOrg[1]) * g_cfg.turnPivot, g_drawOrg[2] };
         for (int i = 0; i < n; ++i) RotateBone(m[i], R, o, o);
     }
+    if (shift == kShiftLegs && g_wallCount > 0)
+        for (int i = 0; i < n; ++i) WallClip::Clip(g_wallPlanes, g_wallCount, m[i].m[0][3], m[i].m[1][3]);
     if (shift == kShiftLegs) SaveVisibleFeet(m, n);
     if (shift == kShiftAnim && g_cfg.cs2Anims) MatchShadowFeet(m, n);
     if (shift != kShiftNone && g_cfg.cs2Anims) ApplySmoothCriminal(m, n);
@@ -1396,6 +1490,7 @@ int __fastcall hk_DrawModel(void* rend, void* /*edx*/, int flags, const uint8_t*
             g_viewFollowYaw = g_followYaw;
             UpdateCs2Anim(ent, g_drawYaw + g_followYaw, duck);
             g_viewFollowYaw -= g_turnLag; // the shadow's legs trail too
+            UpdateWalls(ent, g_drawYaw + g_followYaw);
         }
         // this does not work, as csgo player models are compiled fully opaque, would need to set mostlyopaque in the qc files for agents for this to work.
 
@@ -1555,6 +1650,7 @@ int __fastcall hk_WM_DrawModel(void* rend, void* /*edx*/, int flags, const uint8
     if (!(flags & kStudio_ShadowDepth)) { ++c_wmMainSkipped; return 0; }
     if (g_cfg.shadowMode != 2 && g_cfg.shadowMode != 3) return 0; // shadow has no arms to hold it
     if (!WorldModelIsActiveLocal(wm)) return 0;                     // only the gun in your hands
+    if (g_cfg.cs2Anims && g_animState.chute > 0.5f) return 0;       // both hands are on the parachute
     uint32_t* visFlags = reinterpret_cast<uint32_t*>(wm + 0x274);
     uint32_t saved = *visFlags;
     *visFlags = saved | 1;
