@@ -296,6 +296,7 @@ constexpr uintptr_t kRva_MainViewForward = 0x05245AD8;
 constexpr uintptr_t kOff_Flags = 0x104;              // m_fFlags (from the RecvTable)
 uint32_t       g_offDefusing = 0, g_offProgressBar = 0, g_offGrabbing = 0; // netvars, 0 = not found
 uint32_t       g_offStartedArming = 0; // CC4::m_bStartedArming, 0 = not found
+uint32_t       g_offIsWalking = 0;     // m_bIsWalking, 0 = not found
 uint32_t       g_offLadderNormal = 0; // m_vecLadderNormal (netvar), 0 = not found
 constexpr uintptr_t kOff_ActiveWeaponHandle = 0x2F08; // m_hActiveWeapon (from the RecvTable)
 bool WorldModelIsActiveLocal(char* wm) {
@@ -656,6 +657,7 @@ void TryResolveSpectateOffsets() {
     if (FpNetvar::FindProp(rd, table, "m_vecLadderNormal", 0, 0, ladderNormal)) g_offLadderNormal = ladderNormal;
     uint32_t found = 0; // optional: the plant and defuse animations
     if (FpNetvar::FindProp(rd, table, "m_bIsDefusing", 0, 0, found)) g_offDefusing = found;
+    if (FpNetvar::FindProp(rd, table, "m_bIsWalking", 0, 0, found)) g_offIsWalking = found;
     if (FpNetvar::FindProp(rd, table, "m_iProgressBarDuration", 0, 0, found)) g_offProgressBar = found;
     if (FpNetvar::FindProp(rd, table, "m_bIsGrabbingHostage", 0, 0, found)) g_offGrabbing = found;
     uint32_t c4Table = FpNetvar::FindClassTable(rd, SafeGetAllClasses(vclient), "CC4");
@@ -1071,6 +1073,7 @@ void UpdateCs2Anim(char* ent, float yawDeg, float duck) {
     in.left = -v[0] * s + v[1] * c;
     in.up = v[2];
     in.duck = duck;
+    if (g_offIsWalking) in.walking = *reinterpret_cast<uint8_t*>(ent + g_offIsWalking) != 0;
     in.parachute = g_cfg.parachute && *reinterpret_cast<uint8_t*>(ent + kOff_MoveType) == 2; // MOVETYPE_WALK
     in.onGround = (*reinterpret_cast<uint32_t*>(ent + kOff_Flags) & 1) != 0; // FL_ONGROUND
     in.dt = dt;
