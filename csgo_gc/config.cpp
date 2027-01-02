@@ -97,6 +97,12 @@ void GCConfig::Load()
         m_cs2hudEnabled = cs2hud->GetNumber("enabled", m_cs2hudEnabled);
     }
 
+    const KeyValue *cs2anims = config.GetSubkey("cs2anims");
+    if (cs2anims)
+    {
+        m_cs2AnimsEnabled = cs2anims->GetNumber("enabled", m_cs2AnimsEnabled);
+    }
+
     const KeyValue *discord = config.GetSubkey("discord_rpc");
     if (discord)
     {

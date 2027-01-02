@@ -85,3 +85,9 @@
 {
 	"enabled"	"1"	// 0 = leave the hud alone. not recommended. if you set this to 0 it will shit itself.
 }
+
+// CS2 player animations: put the studiomdl output (animset_ct.*, animset_t.*) in cs2go/gc/cs2anims
+"cs2anims"
+{
+	"enabled"	"1"
+}

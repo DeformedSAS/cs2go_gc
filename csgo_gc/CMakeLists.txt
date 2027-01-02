@@ -30,6 +30,7 @@ FetchContent_MakeAvailable(funchook)
 add_library(csgo_gc STATIC
     appid.cpp
     case_opening.cpp
+    cs2anims.cpp
     config.cpp
     cs2hud.cpp
     discord_ipc.cpp

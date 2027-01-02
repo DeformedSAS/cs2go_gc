@@ -71,6 +71,13 @@ public:
     // cs2 style health/ammo hud (windows client only), see cs2hud.cpp
     bool m_cs2hudEnabled{ true };
 
+public:
+    bool Cs2AnimsEnabled() const { return m_cs2AnimsEnabled; }
+
+private:
+    // CS2 player animsets, see cs2anims.cpp
+    bool m_cs2AnimsEnabled{ true };
+
 private:
     // default to valve weights
     std::vector<RarityWeight> m_rarityWeights{
